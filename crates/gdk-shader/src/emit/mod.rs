@@ -318,6 +318,8 @@ mod mark_tests;
 mod mask_flag_tests;
 #[cfg(test)]
 mod mask_join_tests;
+#[cfg(test)]
+mod scalar_pack_tests;
 mod deltas;
 mod rect;
 pub use container::sign as sign_container;
@@ -1498,6 +1500,19 @@ fn emit_form_with(
             (0, _) => 1,
             _ => 0,
         };
+    }
+    // Metal Shader Converter maps a colour target from red, whatever column
+    // the element starts at. An export of only blue and alpha (or alpha
+    // alone) otherwise lands in red and green, and an alpha-only write
+    // leaves a cleared target transparent. Start the element at red and
+    // widen it through the last exported channel; the gap is the
+    // never-written mask. Stores already use the export's channel.
+    // (Idea: Aoody743/MetalVI c9aff45, from BareMetalVI #672, GPL-3.0.)
+    if pixel {
+        for e in outputs.iter_mut().filter(|e| e.kind == 16 && e.col != 0) {
+            e.cols = e.col.saturating_add(e.cols).min(4);
+            e.col = 0;
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.

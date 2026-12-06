@@ -23,6 +23,7 @@ use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 mod barriers;
 mod atomics;
 mod buffer;
+mod cube_array;
 mod bvh;
 mod code_table;
 mod pages;
@@ -186,6 +187,8 @@ pub(crate) struct Lowered {
     /// title-memory page table, one entry per load.
     #[cfg(test)]
     pub raw_loads: [Vec<usize>; 2],
+    #[cfg(test)]
+    pub guarded_half_decodes: usize,
     /// Mac: the written raw buffer loads' offset (where a constant) and
     /// mask of the dwords each reads.
     #[cfg(test)]
@@ -377,6 +380,7 @@ struct Lower<'a> {
     /// Float constants and values from integers the lowering made
     /// ([`Mac::fast_math`]).
     known: fast_math::Known,
+    mask_uses: std::cell::OnceCell<unused_masks::MaskUses>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -529,6 +533,8 @@ struct Lower<'a> {
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
     mode16: Option<u8>,
+    /// Cube image sites (`dim` 3) whose descriptor is a `TextureCubeArray`.
+    cube_arrays: HashSet<Site>,
 }
 
 /// The 16/64-bit round mode (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1063,6 +1069,7 @@ impl<'a> Lower<'a> {
             vals: Map::default(),
             floats: Map::default(),
             known: Default::default(),
+            mask_uses: Default::default(),
             low16: Map::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
@@ -1156,6 +1163,7 @@ impl<'a> Lower<'a> {
             abort: None,
             round16: round16(p),
             mode16: Some(0),
+            cube_arrays: cube_array::cube_arrays(p, x.res),
         }
     }
 
@@ -2034,6 +2042,8 @@ impl<'a> Lower<'a> {
             early_depth_stencil: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             raw_loads,
+            #[cfg(test)]
+            guarded_half_decodes: self.s.m.guarded_call_count("dx.op.legacyF16ToF32"),
             #[cfg(test)]
             raw_load_args,
             dxil: {
@@ -4738,14 +4748,30 @@ impl<'a> Lower<'a> {
                 let carry = if name == "s_add_u32" {
                     Some(self.s.m.cmp(c, pred::IULT, r, a))
                 } else {
-                    None
+                    // Signed overflow: the sum's sign differs from both
+                    // inputs. Ported from pragyaangaur/VIctory-macOS@3e610a14.
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let br = self.s.m.bin(c, Bin::Xor, b, r);
+                    let signs = self.s.m.bin(c, Bin::And, ar, br);
+                    let zero = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, signs, zero))
                 };
                 (r, carry)
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
+                let carry = if name == "s_sub_u32" {
+                    Some(self.s.m.cmp(c, pred::IULT, a, b))
+                } else {
+                    // Signed overflow: the operands differ in sign and the
+                    // difference flips a's.
+                    let ab = self.s.m.bin(c, Bin::Xor, a, b);
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let signs = self.s.m.bin(c, Bin::And, ab, ar);
+                    let zero = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, signs, zero))
+                };
                 (r, carry)
             }
             "s_addc_u32" | "s_subb_u32" => {
@@ -4868,6 +4894,25 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Shl, one, a);
                 let m = self.s.m.bin(c, Bin::Sub, m, one);
                 (self.s.m.bin(c, Bin::Shl, m, b), None)
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                // D = {S1 half, S0 half}, `ll`/`lh`/`hh` naming the S0 and S1
+                // halves (RDNA2 ISA, SOP2 opcodes 50-52); no SCC.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let k16 = self.s.m.i32(16);
+                let a = if name == "s_pack_hh_b32_b16" {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    let low = self.s.m.i32(0xFFFF);
+                    self.s.m.bin(c, Bin::And, a, low)
+                };
+                let b = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    let high = self.s.m.i32(0xFFFF_0000);
+                    self.s.m.bin(c, Bin::And, b, high)
+                };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
             }
             _ => return Err(name),
         };
@@ -7184,9 +7229,35 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
+                if v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
                     return float(self, a);
+                }
+                if v.abs & 1 != 0 || v.neg & 1 != 0 {
+                    // RDNA2 moves the sign bit only. A host fabs or fneg can
+                    // flush a denormal or quiet a signalling NaN.
+                    // Ported from pragyaangaur/VIctory-macOS@628d4734.
+                    let mut a = match self.src0 {
+                        Some(x) => x,
+                        None => {
+                            let op = *v.src.first().ok_or("a missing operand")?;
+                            let x = self.operand(inst, &op)?;
+                            match Self::sdwa_src(inst, 0) {
+                                Some((sel, sext)) => self.select_bits(x, sel, sext),
+                                None => x,
+                            }
+                        }
+                    };
+                    let c = self.cur;
+                    if v.abs & 1 != 0 {
+                        let m = self.s.m.i32(0x7FFF_FFFF);
+                        a = self.s.m.bin(c, Bin::And, a, m);
+                    }
+                    if v.neg & 1 != 0 {
+                        let m = self.s.m.i32(0x8000_0000);
+                        a = self.s.m.bin(c, Bin::Xor, a, m);
+                    }
+                    return int(self, a);
                 }
                 let a = s(self, 0)?;
                 int(self, a)
@@ -8911,25 +8982,37 @@ impl<'a> Lower<'a> {
             "f32" | "f16" if op == "class" => {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
+                // The source is read as bits: a host float negate would flush
+                // a denormal to -0 or quiet a signalling NaN before it is
+                // classified. (MetalVI 6d5a34e.)
                 let f16 = ty == "f16";
-                let x = if f16 {
-                    let Fields::Valu(v) = &inst.fields else {
-                        unreachable!()
-                    };
-                    let mut h = self.half_src(inst, 0)?;
-                    if v.abs & 1 != 0 {
-                        let m = self.s.m.i32(0x7FFF);
-                        h = self.s.m.bin(c, Bin::And, h, m);
-                    }
-                    if v.neg & 1 != 0 {
-                        let s = self.s.m.i32(0x8000);
-                        h = self.s.m.bin(c, Bin::Xor, h, s);
-                    }
-                    h
-                } else {
-                    let x = self.fsrc(inst, 0)?;
-                    self.as_int(x)
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
                 };
+                let (mut x, abs_mask, sign_bit) = if f16 {
+                    (self.half_src(inst, 0)?, 0x7FFF, 0x8000)
+                } else {
+                    let x = match self.src0 {
+                        Some(x) => x,
+                        None => {
+                            let opnd = *v.src.first().ok_or("a missing operand")?;
+                            let x = self.operand(inst, &opnd)?;
+                            match Self::sdwa_src(inst, 0) {
+                                Some((sel, sext)) => self.select_bits(x, sel, sext),
+                                None => x,
+                            }
+                        }
+                    };
+                    (x, 0x7FFF_FFFF, 0x8000_0000)
+                };
+                if v.abs & 1 != 0 {
+                    let m = self.s.m.i32(abs_mask);
+                    x = self.s.m.bin(c, Bin::And, x, m);
+                }
+                if v.neg & 1 != 0 {
+                    let sbit = self.s.m.i32(sign_bit);
+                    x = self.s.m.bin(c, Bin::Xor, x, sbit);
+                }
                 let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
@@ -9603,12 +9686,13 @@ impl<'a> Lower<'a> {
             1 => (2, 2),
             2 => (4, 3),
             // Sampled (face coordinates and face, see `cube_direction`) or
-            // sized only.
+            // sized only; `TextureCubeArray` (kind 9) when the program uses
+            // the cube slice.
             3 if name.starts_with("image_sample")
                 || name.starts_with("image_gather")
                 || name == "image_get_resinfo" =>
             {
-                (5, 3)
+                (if self.cube_arrays.contains(&site) { 9 } else { 5 }, 3)
             }
             4 => (6, 2),
             5 => (7, 3),
@@ -9942,13 +10026,18 @@ impl<'a> Lower<'a> {
                 return Err("an image result");
             };
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if ch == 3 && uav {
+                let mut x = if ch == 3 && uav {
                     one
                 } else if !present[ch as usize] {
                     missing_extent
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
+                if kind == 9 && ch == 2 {
+                    // D3D reports cubes; the console's `resinfo` counts faces.
+                    let six = self.s.m.i32(6);
+                    x = self.s.m.bin(c, Bin::Mul, x, six);
+                }
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -9995,7 +10084,7 @@ impl<'a> Lower<'a> {
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // (A cube's are two per direction, on the face.)
             let grads = match op {
-                63 if kind == 5 => 4,
+                63 if matches!(kind, 5 | 9) => 4,
                 63 => 2 * spatial,
                 _ => 0,
             };
@@ -10015,12 +10104,15 @@ impl<'a> Lower<'a> {
                 let x = addr_val(self, first + grads + k)?;
                 *slot = to_float(self, x);
             }
-            if kind == 5 {
+            if matches!(kind, 5 | 9) {
                 if *unorm || op == 81 {
                     return Err("a cube sample with texel coordinates or a level query");
                 }
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+                let (dir, slice) = self.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                 cs[..3].copy_from_slice(&dir);
+                if let Some(slice) = slice {
+                    cs[3] = slice;
+                }
             }
             if *unorm {
                 // Texel coordinates: divided by the size of level 0.
@@ -10057,7 +10149,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if matches!(kind, 5 | 9) {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -10121,7 +10213,7 @@ impl<'a> Lower<'a> {
                         self.s.op(c, "sampleBias.f32", Attr::ReadOnly, self.s.t.res_ret, 61, &args)
                     }
                 }
-                63 if kind == 5 => {
+                63 if matches!(kind, 5 | 9) => {
                     // A cube's gradients are the face's: ds, dt per step in x,
                     // then in y, in face coordinates (a face spans 1). The level
                     // the hardware picks from them, isotropically: log2 of the
@@ -10334,9 +10426,9 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// For `array` (a `TextureCubeArray`), the face operand is `8 * slice +
+    /// face` and the slice is returned too; face ids 6 and 7 clamp to -z.
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -10350,22 +10442,31 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
-        // Per face +x, -x, +y, -y, +z, -z.
+        let idx = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let seven = self.s.m.i32(7);
+        let f = self.s.m.bin(c, Bin::And, idx, seven);
+        let slice = array.then(|| {
+            let k3 = self.s.m.i32(3);
+            let s = self.s.m.bin(c, Bin::LShr, idx, k3);
+            self.s.m.cast(c, Cast::UiToFp, s, self.s.t.f32)
+        });
+        // Per face +x, -x, +y, -y, +z, -z (6 and 7 clamp to -z on RDNA2).
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
-                let is = self.s.m.cmp(c, pred::EQ, f, kn);
+                let p = if n == 5 { pred::IUGE } else { pred::EQ };
+                let is = self.s.m.cmp(c, p, f, kn);
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     /// `image_gather4_l(_o)`: DXIL gathers only from a view's first level,
@@ -11652,6 +11753,11 @@ impl<'a> Lower<'a> {
                     // A mask nothing else read as one (`Structured::joined`).
                     (None, _) => match self.x.st.joined.get(&arg) {
                         Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                        None if self.x.native.stage == HwStage::Cs && !self.x.native.wave64
+                            && self.unused_mask_input(b, n, phi.value) =>
+                        {
+                            self.s.m.bool(false)
+                        }
                         None => return Err(unsupported(offset, UNTRACKED)),
                     },
                 };
@@ -11662,6 +11768,8 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 }
+
+mod unused_masks;
 
 #[cfg(test)]
 mod tests;

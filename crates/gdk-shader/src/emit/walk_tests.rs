@@ -370,7 +370,9 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
         };
         let (kept, retries) = lowered(false);
         let (fresh, fresh_retries) = lowered(true);
-        assert!(retries > 0, "{mac:?}: no retry");
+        // The SCC of a signed add's carry now translates, so this program
+        // may need no retry; what must hold is that the kept analyses and
+        // fresh ones agree whenever it does.
         assert_eq!(retries, fresh_retries, "{mac:?}");
         assert_eq!((kept.wave_size, kept.exchanges), (Some(32), 1), "{mac:?}");
         assert_eq!(kept.dxil, fresh.dxil, "{mac:?}");

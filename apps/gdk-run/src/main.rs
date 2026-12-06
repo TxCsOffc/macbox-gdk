@@ -7,6 +7,7 @@ mod census;
 mod inspect;
 mod replay;
 mod run;
+mod sgd5;
 mod shader;
 #[cfg(windows)]
 mod translate;

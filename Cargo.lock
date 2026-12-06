@@ -337,6 +337,7 @@ dependencies = [
  "gdk-pe",
  "gdk-shader",
  "memchr",
+ "miniz_oxide",
  "tracing",
  "walkdir",
 ]

@@ -25,6 +25,9 @@ use crate::{HleExport, HleModule};
 // macOS port: input switches of our own (`MACBOX_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
+// macOS port: PC mouse and keyboard (`MACBOX_CONTROLS=mnk`), after larp's.
+#[cfg(windows)]
+pub(crate) mod mouse;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).
@@ -144,6 +147,15 @@ trait Source: Send {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    #[cfg(windows)]
+    if mouse::mnk_enabled() {
+        return mouse::mnk_pad(keys);
+    }
+    keys_pad(keys)
+}
+
+/// The keyboard's stand-in gamepad as `FALLBACK_BUTTONS` lists it.
+fn keys_pad(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -186,7 +198,7 @@ fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState]) {
     if scripted.is_empty() {
         return;
     }
-    let extra = fallback(scripted);
+    let extra = keys_pad(scripted);
     if let Some(pad) = pads.iter_mut().flatten().next() {
         *pad = merge_pad(*pad, extra);
     }
@@ -557,7 +569,7 @@ impl State {
             let base = fallback(&keys);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
-                return merge_pad(base, fallback(scripted));
+                return merge_pad(base, keys_pad(scripted));
             }
             base
         });
@@ -594,7 +606,7 @@ impl State {
         let base = if scripted.is_empty() {
             base
         } else {
-            merge_pad(base, fallback(scripted))
+            merge_pad(base, keys_pad(scripted))
         };
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = scripted;

@@ -17,6 +17,7 @@ gdk-shader = { workspace = true, features = ["host"] }
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
+miniz_oxide.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 tracing.workspace = true

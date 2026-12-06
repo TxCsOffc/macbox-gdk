@@ -12,9 +12,11 @@ use gdk_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_pr
 /// Files above this size are skipped (read whole into memory for now).
 pub(crate) const MAX_FILE: u64 = 2 << 30;
 
-/// A standalone DXBC/DXIL shader container located in a file.
+/// A DXBC/DXIL shader container located in a file: as is, or packed in a
+/// record (`crate::sgd5`).
 pub(crate) enum Source<'a> {
     Raw { offset: usize, data: &'a [u8] },
+    Packed(crate::sgd5::Record<'a>),
 }
 
 impl Source<'_> {
@@ -22,25 +24,34 @@ impl Source<'_> {
     pub(crate) fn bytes(&self) -> Option<Cow<'_, [u8]>> {
         match self {
             Source::Raw { data, .. } => Some(Cow::Borrowed(data)),
+            Source::Packed(r) => r.unpack().map(Cow::Owned),
         }
     }
 
     pub(crate) fn label(&self) -> String {
         match self {
             Source::Raw { offset, .. } => format!("@{offset:#x}"),
+            Source::Packed(r) => format!("@{:#x} packed", r.offset),
         }
     }
 }
 
-/// Every standalone DXBC/DXIL container found in `data` by its magic header.
+/// The packed records of a shader file, and every container stored as is,
+/// found by its magic header.
 pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
-    memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
-        })
-        .collect()
+    let mut out: Vec<Source<'_>> = Vec::new();
+    if crate::sgd5::holds_records(data) {
+        out.extend(crate::sgd5::records(data).map(Source::Packed));
+    }
+    out.extend(
+        memchr::memmem::find_iter(data, b"DXBC")
+            .filter(|&offset| Container::parse(&data[offset..]).is_ok())
+            .map(|offset| Source::Raw {
+                offset,
+                data: &data[offset..],
+            }),
+    );
+    out
 }
 
 #[derive(Default)]

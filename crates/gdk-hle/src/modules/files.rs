@@ -403,6 +403,15 @@ pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
     host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
 }
 
+/// The last `GetDiskFreeSpaceExW` answer, kept for a second. A title that
+/// polls free space (every frame in a heavy scene) otherwise sits in Wine's
+/// mountmgr server call, which holds Wine's one virtual-memory lock across
+/// it: 255 of 605 samples of a title thread in the M5 investigation, and the
+/// guard faults and `VirtualProtect`s of the other threads wait on that lock
+/// (Solarthis/victory-macos-m5 `docs/m5-investigation/studies/breakthrough-vmlock.md`
+/// row 3, "cache `GetDiskFreeSpace*` in the HLE for a second").
+static DISK_FREE: Mutex<Option<(std::time::Instant, Vec<u16>, [u64; 3])>> = Mutex::new(None);
+
 pub extern "system" fn GetDiskFreeSpaceExW(
     path: *const u16,
     available: *mut u64,
@@ -410,12 +419,49 @@ pub extern "system" fn GetDiskFreeSpaceExW(
     free: *mut u64,
 ) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "GetDiskFreeSpaceExW": extern "system" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32)(
+    // The key: the path as the host will see it, up to its terminator (a null
+    // path asks about the current volume).
+    let key: Vec<u16> = if p.ptr().is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: a NUL-terminated wide string, as the API requires.
+        unsafe {
+            let mut n = 0;
+            while *p.ptr().add(n) != 0 {
+                n += 1;
+            }
+            std::slice::from_raw_parts(p.ptr(), n).to_vec()
+        }
+    };
+    let put = |v: [u64; 3]| {
+        // SAFETY: the caller's out pointers, each null or writable.
+        unsafe {
+            for (out, x) in [available, total, free].into_iter().zip(v) {
+                if !out.is_null() {
+                    *out = x;
+                }
+            }
+        }
+    };
+    if let Some((at, k, v)) = DISK_FREE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *k == key
+        && at.elapsed() < std::time::Duration::from_secs(1)
+    {
+        put(*v);
+        return 1;
+    }
+    let (mut a, mut t, mut f) = (0u64, 0u64, 0u64);
+    let ok = host!("kernel32.dll", "GetDiskFreeSpaceExW": extern "system" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32)(
         p.ptr(),
-        available,
-        total,
-        free,
-    )
+        &mut a,
+        &mut t,
+        &mut f,
+    );
+    if ok != 0 {
+        *DISK_FREE.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), key, [a, t, f]));
+        put([a, t, f]);
+    }
+    ok
 }
 
 /// Wants a volume root: a virtual drive answers for the host volume its

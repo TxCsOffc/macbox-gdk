@@ -604,6 +604,10 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // macOS port: the mouse as the right stick (`MACBOX_CONTROLS=mnk`).
+    if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
+        return 0;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);

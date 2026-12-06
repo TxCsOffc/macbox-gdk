@@ -1245,9 +1245,15 @@ static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 fn usage_for(desc: &ResourceDesc) -> u64 {
     let raw = pixel(desc);
     let writable = format::shader_writable(raw) || (raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1);
+    // An atomic on an unordered R32 integer texture needs
+    // `MTLTextureUsageShaderAtomic` (0x20): without it an atomic on a 3D
+    // texture lands in depth slice 0 whatever slice the shader names, so a
+    // light cluster grid filled by atomics keeps one slice.
+    let atomic = desc.flags & UNORDERED != 0 && (raw == mtl::R32_UINT || raw == mtl::R32_SINT);
     1 | 0x10
         | if desc.flags & (RENDER_TARGET | DEPTH_FLAG) != 0 { 4 } else { 0 }
         | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 }
+        | if atomic { 0x20 } else { 0 }
 }
 
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
