@@ -433,6 +433,105 @@ fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {
     draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true);
 }
 
+/// The quad mask variant of a pipeline without a pixel program
+/// (`gdk_shader::emit::quad_mask_ps`; a draw under the title's per-draw quad
+/// sample mask): a depth-only pipeline whose pixel stage only kills the
+/// pixels the user-data dword leaves out, drawn over a depth target cleared
+/// to 1 by a triangle at depth 0. A pixel's depth is 0 where it was written
+/// and 1 where it was killed: exactly the pixels whose bit
+/// `(x & 1) | (y & 1) << 1` of the mask is set are written, in every quad of
+/// the target. Also with the position at another row of the pixel stage's
+/// signature than the vertex stage's (a variant made from a program that
+/// reads inputs puts it in a row of its own).
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn a_draw_under_a_quad_mask_writes_only_the_pixels_the_mask_enables() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    use gdk_shader::{Container, FourCC};
+    let name = "a_draw_under_a_quad_mask_writes_only_the_pixels_the_mask_enables";
+    let Some(m) = bridge(name) else { return };
+    let (w, h) = (8u32, 8u32);
+    // The pixel stage's 4 dwords of user data; the vertex stage has none.
+    let layout = RootLayout {
+        params: vec![Param {
+            kind: ParamKind::Constants { dwords: 4 },
+            register: 0,
+            space: gdk_shader::emit::USER_DATA_SPACE,
+            visibility: Visibility::Pixel,
+        }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    // The first stage as the variant's pixel stage reads its position: the
+    // vertex program's own container, and a copy whose position is at row 3
+    // (rows of 32 bytes after the 8-byte head: the register is the sixth word).
+    let osg1 = Container::parse(DRAW_VS).unwrap().part(FourCC::OSG1).expect("outputs").data;
+    let at = osg1.as_ptr() as usize - DRAW_VS.as_ptr() as usize + 8 + 20;
+    let mut elsewhere = DRAW_VS.to_vec();
+    elsewhere[at..at + 4].copy_from_slice(&3u32.to_le_bytes());
+    let session = |first: &[u8]| gdk_shader::emit::quad_mask_ps(first).expect("a pixel stage");
+    let depth_format = format::mtl::DEPTH32_FLOAT;
+    let depth = m
+        .texture(TextureArgs { kind: texture::kind::TWO, format: depth_format, width: u64::from(w), height: u64::from(h), usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth target");
+    let memory = Memory::new(1 << 20);
+    let wrapped = m.wrap(memory.at, memory.len).expect("wrap");
+    let (row, image) = (u64::from(w) * 4, u64::from(w) * 4 * u64::from(h));
+    let always = m.depth_state(DepthArgs { compare: 7, write: 1, ..Default::default() }).expect("a depth state");
+    let targets = RenderTargets { samples: 1, topology: 3, depth: depth_format, ..Default::default() };
+    for (label, signature) in [("the vertex stage's row", DRAW_VS), ("another row", &elsewhere[..])] {
+        let stage = session(signature);
+        assert_eq!(stage.user_data[0].root, gdk_shader::native::RootType::Other(gdk_shader::emit::USER_QUAD_MASK));
+        let pixel = with_root_signature(&stage.dxil, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+        let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("{label}: pipeline: {e}"),
+        };
+        for mask in [0b1111u32, 0b0000, 0b0001, 0b0010, 0b0100, 0b1000, 0b0110, 0b1001, 0b0111] {
+            let arguments: Vec<u8> = [mask, 0, 0, 0].iter().flat_map(|d| d.to_le_bytes()).collect();
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: depth.handle, load: 1, store: 0, ..Default::default() };
+            s.pass(&[], Some((attachment, 1.0)), None, (w, h), 1, 1);
+            s.render_pipeline(pipeline.handle, always);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, w as f32, h as f32, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, w, h]]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            const TRIANGLE: u64 = 3;
+            s.draw(TRIANGLE, 0, 3, 1, 0);
+            s.end_pass();
+            s.barrier();
+            s.download(depth.handle, 0, 0, [0; 3], [w, h, 1], wrapped.handle, 0, row, image);
+            let before = m.errors();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), before, "{label}: a command buffer ended in an error");
+            let words = memory.words();
+            for y in 0..h {
+                for x in 0..w {
+                    let enabled = mask >> ((x & 1) | (y & 1) << 1) & 1 != 0;
+                    let depth = f32::from_bits(words[(y * w + x) as usize]);
+                    assert_eq!(
+                        depth,
+                        if enabled { 0.0 } else { 1.0 },
+                        "{label}: mask {mask:#06b}, pixel ({x}, {y}) should be {}",
+                        if enabled { "written" } else { "killed" }
+                    );
+                }
+            }
+        }
+        m.release(pipeline.handle);
+    }
+    for handle in [depth.handle, wrapped.handle, always] {
+        m.release(handle);
+    }
+}
+
 #[cfg(macbox_dxc_metal)]
 const DRAW_DUAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-dual.dxil"));
 

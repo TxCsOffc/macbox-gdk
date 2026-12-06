@@ -361,6 +361,12 @@ pub(crate) struct Recording {
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
+    /// The title's quad sample mask since it last set a pipeline
+    /// (`crate::quad_mask`; `OMSetSampleMaskX`).
+    quad: crate::quad_mask::Mask,
+    /// The pixels of the quad the draw being bound enables: the dword its
+    /// pixel stage reads in a quad mask variant (`USER_QUAD_MASK`).
+    quad_bits: u32,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `unmap_epoch` change so every hit is already pinned
     /// in `self.current.pins`; `grow_epoch` clears only `root_entries`).
@@ -1194,6 +1200,8 @@ impl Recording {
                 self.thread_counts.get(dword as usize).copied().unwrap_or(0)
             }
             (_, RootType::Other(gdk_shader::emit::USER_FRAME_SECONDS)) => 0,
+            // The pixels of the quad the draw enables (`quad_pipeline`).
+            (_, RootType::Other(gdk_shader::emit::USER_QUAD_MASK)) => self.quad_bits,
             // A root view the shader reads through the heap
             // (`gdk_shader::emit`, "Root SRVs and root UAVs"): the raw
             // view of the wrap (or contiguous multi-wrap span) holding the
@@ -1418,7 +1426,24 @@ impl Recording {
         &mut self,
         expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
+        unrun(5);
+        if viewport_log()
+            && self.depth.is_some()
+            && let Some(v) = self.viewports.first()
+        {
+            *VIEWPORT_DRAWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(std::collections::HashMap::new)
+                .entry((v[2] as u32, v[3] as u32))
+                .or_default() += 1;
+        }
+        let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute) else {
+            unrun(0);
+            return None;
+        };
+        // Under a quad sample mask that leaves pixels out: the pipeline's variant.
+        let p = self.quad_pipeline(p);
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -1444,11 +1469,13 @@ impl Recording {
             }
         }
         if !ok_stages {
+            unrun(1);
             self.stage_args = stages;
             return None;
         }
         self.apply_pending_twin_uses();
         if !self.pass() {
+            unrun(2);
             self.stage_args = stages;
             return None;
         }
@@ -1716,6 +1743,7 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
+        // (a reset list has no quad sample mask: `quad` is its default)
         *r = Recording {
             pipeline: pipeline as usize,
             arg_buf,
@@ -1724,6 +1752,10 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
             ..Default::default()
         };
     });
+    // mac: `MACBOX_MASK_COUNT=1` (`crate::mask_count`).
+    if crate::mask_count::on() {
+        crate::mask_count::reset(this, pipeline);
+    }
     drop(old);
     crate::object::S_OK
 }
@@ -1733,7 +1765,34 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 }
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
-    with_state(this, |r| r.pipeline = pipeline as usize);
+    // mac: `MACBOX_MASK_COUNT=1` (`crate::mask_count`).
+    if crate::mask_count::on() {
+        crate::mask_count::pipeline(this, pipeline);
+    }
+    // A pipeline set puts its own sample mask back on the four pixels of a
+    // quad: the title's `OMSetSampleMaskX` lasts until it (`crate::quad_mask`).
+    with_state(this, |r| r.set_pipeline(pipeline as usize));
+}
+
+impl Recording {
+    /// The title sets pipeline `pipeline`: its own sample mask is back on the
+    /// four pixels of a quad, which ends the title's `OMSetSampleMaskX`.
+    fn set_pipeline(&mut self, pipeline: usize) {
+        self.pipeline = pipeline;
+        self.quad.reset();
+    }
+}
+
+/// `OMSetSampleMaskX(mask)` (slot 142, 0x470 in newer lists): the title's
+/// quad sample mask for the draws that follow, until it sets a pipeline
+/// (`crate::quad_mask`; `MACBOX_QUAD_MASK=0` ignores it). The diagnostics
+/// (`MACBOX_MASK_COUNT`, `MACBOX_DEPTH_TOUCH_LOG`, `MACBOX_SYNC_CENSUS`) are
+/// the shared method's.
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    super::sample_mask_x(this, mask);
+    if crate::quad_mask::on() {
+        with_state(this, |r| r.quad.set(mask));
+    }
 }
 
 extern "system" fn topology(this: This, topology: u32) {
@@ -1918,6 +1977,59 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
 }
 
 impl Recording {
+    /// A draw with the bound title pipeline and no pixel of its quads enabled
+    /// by the title's quad sample mask, whose first stage stores nothing, is
+    /// not recorded (`crate::quad_mask::masked_out`).
+    fn quad_masked_out(&mut self) -> bool {
+        if !self.quad.is_set() || !crate::quad_mask::on() {
+            return false;
+        }
+        let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute) else {
+            return false;
+        };
+        let class = self.quad.class(p.samples, p.sample_mask);
+        // (a first stage that is not translated stores, as far as is known)
+        let stores = p.stages.first().and_then(|(s, _)| s.translated()).is_none_or(|t| t.stores());
+        let out = crate::quad_mask::masked_out(class, stores);
+        if out {
+            crate::quad_mask::count(crate::quad_mask::Count::Skipped);
+        }
+        out
+    }
+
+    /// The pipeline a draw with `p`, the bound title pipeline's, runs with:
+    /// its quad mask variant when the title's quad sample mask leaves pixels
+    /// of the quad out, with the pixels it enables in `quad_bits` for the
+    /// variant's pixel stage; `p` itself otherwise, and while the variant is
+    /// being made or when it cannot be (the draw is then drawn whole, as
+    /// without the mask: counted, and said once by `quad_metal_pipeline`).
+    fn quad_pipeline(&mut self, p: &'static crate::pipeline::metal::MetalPipeline) -> &'static crate::pipeline::metal::MetalPipeline {
+        use crate::quad_mask::{Count, count};
+        self.quad_bits = 0xF;
+        if !self.quad.is_set() || !crate::quad_mask::on() {
+            return p;
+        }
+        let quad = self.quad.class(p.samples, p.sample_mask);
+        if quad.partial {
+            count(Count::Partial);
+        }
+        if !quad.leaves_pixels_out() {
+            return p;
+        }
+        match crate::pipeline::quad_metal_pipeline(self.pipeline as This) {
+            // (the same first stage and way to draw it, as the draw was checked for)
+            Some(v) if v.mesh == p.mesh && v.geometry.is_some() == p.geometry.is_some() => {
+                self.quad_bits = quad.enabled;
+                count(Count::Variant);
+                v
+            }
+            _ => {
+                count(Count::Whole);
+                p
+            }
+        }
+    }
+
     /// Whether the draw goes through the pipeline's geometry program (its
     /// sizes), the input being triangles: a rectangle list, or a triangle
     /// list for a pipeline that has one. `None` for other draws; a
@@ -1935,7 +2047,11 @@ impl Recording {
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
+        if r.quad_masked_out() {
+            return;
+        }
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
@@ -1962,7 +2078,11 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
+        if r.quad_masked_out() {
+            return;
+        }
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
@@ -2014,7 +2134,11 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
+        if r.quad_masked_out() {
+            return;
+        }
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             r.current.stream.draw_mesh([x, y, z], p.threads);
         }
@@ -2162,10 +2286,12 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             threads = asked;
             groups = std::array::from_fn(|i| asked[i].div_ceil(group[i]));
         }
+        unrun(6);
         let Some(p) = crate::metal::metal()
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
         else {
+            unrun(3);
             return;
         };
         r.flush_pending_clears();
@@ -2178,6 +2304,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let ok = r.arguments_into(p, 0, true, &mut args, &mut arg_fixes);
         r.thread_counts = [0; 3];
         if !ok {
+            unrun(4);
             r.arg_buf = args;
             r.arg_fixes = arg_fixes;
             return;
@@ -2780,6 +2907,10 @@ impl Recording {
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
+    // mac: `MACBOX_MASK_COUNT=1` counts an indirect draw or mesh dispatch as a draw.
+    if crate::mask_count::on() && !matches!(crate::signature::layout(signature), Some((_, [[2 | 105, ..]]))) {
+        super::count_masked(this);
+    }
     with(this, |r| {
         if !r.indirect(signature, max, records, offset, count, count_offset) {
             DROPPED[0].fetch_add(1, Ordering::Relaxed);
@@ -2792,6 +2923,37 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, recor
 fn depth32_pair(a: u64, b: u64) -> bool {
     use crate::metal::format::mtl::{DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8};
     matches!((a, b), (DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8) | (DEPTH32_FLOAT_STENCIL8, DEPTH32_FLOAT))
+}
+
+/// `MACBOX_VIEWPORT_LOG=1`: draws counted by the first viewport's size (with a
+/// depth target bound), listed with the frame line, the commonest first.
+static VIEWPORT_DRAWS: std::sync::Mutex<Option<std::collections::HashMap<(u32, u32), u64>>> = std::sync::Mutex::new(None);
+
+fn viewport_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_VIEWPORT_LOG").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+pub(crate) fn take_viewport_draws() -> String {
+    let m = VIEWPORT_DRAWS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    v.iter().take(5).map(|&((w, h), n)| format!("{w}x{h}:{n}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Draws and dispatches that were recorded but never ran, by where they gave
+/// up: `[draw: no Metal pipeline, draw: root arguments, draw: render pass,
+/// dispatch: no Metal pipeline, dispatch: root arguments]`, and how many
+/// draws and dispatches were asked for in all.
+static UNRUN: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+fn unrun(at: usize) {
+    UNRUN[at].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The counts of [`UNRUN`] since the last call.
+pub(crate) fn take_unrun() -> [u64; 7] {
+    std::array::from_fn(|i| UNRUN[i].swap(0, Ordering::Relaxed))
 }
 
 /// Commands dropped on the Metal backend: `[indirect, resolve, other]`.
@@ -3476,6 +3638,36 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
+    if let Written::Value(value) = what
+        && address % 4 == 0
+        && crate::mac_switches::gpu_value_writes()
+    {
+        // A bottom-of-pipe write of a value: the console stores it once the
+        // work before it is done and before the work after it starts, so
+        // later commands of this list, and lists queued behind it, read the
+        // new value. Where the GPU sees that memory the GPU stores it, in its
+        // place in the stream; stored on the CPU only after the whole
+        // submission, later GPU work in it read the old value. The CPU still
+        // stores it then too: the place the GPU wrote may be a copy of the
+        // title's memory (a remapped or shadowed range) the title's own
+        // reads do not see, and without it the title's CPU waits for a value
+        // that never came (it crashed starting up).
+        with(this, |r| {
+            let Some(place) = crate::metal::memory::translate(address, bytes as u64) else { return };
+            if place.left < bytes {
+                return;
+            }
+            r.flush_pending_clears();
+            r.end_pass();
+            r.current.stream.barrier();
+            let words = (bytes / 4) as u64;
+            let pattern = [value as u32, (value >> 32) as u32, 0, 0];
+            r.current.stream.clear_uav(0, place.handle, place.offset, words | (words << 32), 0, pattern);
+            r.current.stream.fix_place(1, 2, address, bytes as u64);
+            r.current.stream.barrier();
+            r.current.gpu_writes.push((address as usize, bytes));
+        });
+    }
     with_state(this, |r| r.current.after.push((address, what, bytes)));
 }
 
@@ -3586,7 +3778,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         (72, wait64 as *const ()),
         (78, dispatch_x as *const ()),
     ];
-    const MORE: [(usize, *const ()); 8] = [
+    const MORE: [(usize, *const ()); 9] = [
         (83, copy_texture_region_x as *const ()),
         (84, copy_resource_x as *const ()),
         (98, dispatch_mesh_x as *const ()),
@@ -3594,16 +3786,18 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         (129, sync as *const ()),
         (130, sync as *const ()),
         (137, reset_x as *const ()),
+        (142, sample_mask_x as *const ()),
         (146, barrier_groups as *const ()),
     ];
     let mut f = list_table(newer);
     let mut i = 0;
     while i < METHODS.len() + MORE.len() {
         let (slot, method) = if i < METHODS.len() { METHODS[i] } else { MORE[i - METHODS.len()] };
-        // 146 (enhanced barriers) is a newer list's own slot; the rest move
-        // as `newer_slot` says.
-        let at = if slot == 146 { slot } else if newer { super::newer_slot(slot) } else { slot };
-        if slot != 146 || newer {
+        // 142 (the sample mask) and 146 (enhanced barriers) are a newer
+        // list's own slots; the rest move as `newer_slot` says.
+        let own = slot == 142 || slot == 146;
+        let at = if own { slot } else if newer { super::newer_slot(slot) } else { slot };
+        if !own || newer {
             f[at] = method;
         }
         i += 1;
@@ -3616,6 +3810,54 @@ mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+
+    /// The title's quad sample mask lasts until it sets a pipeline, and a
+    /// list that is reset starts without one.
+    #[test]
+    fn a_pipeline_set_puts_the_pipelines_own_sample_mask_back() {
+        use crate::quad_mask::Quad;
+        let mut r = new_recording();
+        assert!(!r.quad.is_set(), "a list starts without a mask");
+        assert_eq!(r.quad.class(1, u32::MAX), Quad::WHOLE);
+        // Only the pixel at (even, even) of each quad.
+        r.quad.set(0xffff);
+        assert!(r.quad.is_set());
+        assert_eq!(r.quad.class(1, u32::MAX).enabled, 0b0001);
+        // Setting the same pipeline again is a pipeline set all the same.
+        r.set_pipeline(0x1000);
+        assert_eq!(r.pipeline, 0x1000);
+        assert!(!r.quad.is_set());
+        assert_eq!(r.quad.class(1, u32::MAX), Quad::WHOLE);
+        // A mask set after the pipeline is the draws' until the next.
+        r.quad.set(0xffff_0000);
+        r.set_pipeline(0x2000);
+        assert!(!r.quad.is_set());
+        // A reset list has the default recording: no mask, all four pixels.
+        r.quad.set(0);
+        let reset = Recording { pipeline: 0x3000, ..Default::default() };
+        assert!(!reset.quad.is_set());
+    }
+
+    /// A variant's pixel stage reads the pixels the draw enables from the
+    /// user-data dword the host fills with `quad_bits`.
+    #[test]
+    fn the_quad_mask_dword_is_filled_from_the_draws_pixels() {
+        let mut r = new_recording();
+        let dword = RootType::Other(gdk_shader::emit::USER_QUAD_MASK);
+        r.quad_bits = 0b0110;
+        assert_eq!(r.user_value(false, 0, dword, 0), Some(0b0110));
+        r.quad_bits = 0xF;
+        assert_eq!(r.user_value(false, 0, dword, 0), Some(0xF));
+    }
+
+    /// Slot 142 is the sample mask in a newer list only, and ours.
+    #[test]
+    fn the_sample_mask_is_a_newer_lists_slot() {
+        assert_eq!(table(true)[142], sample_mask_x as *const ());
+        assert_ne!(table(false)[142], sample_mask_x as *const ());
+        // 146 stays the enhanced barriers'.
+        assert_eq!(table(true)[146], barrier_groups as *const ());
+    }
 
     #[test]
     fn partial_clears_of_integer_views_take_the_closest_value_in_each_channel() {

@@ -692,6 +692,9 @@ impl Lower<'_> {
         if let GroupCond::Const(v) = gb.cond {
             return Ok(self.s.m.bool(v));
         }
+        if self.lockstep.is_some_and(|l| l.lane_pairs) {
+            return self.lane_pairs_stay(gb);
+        }
         let threads: u32 = self
             .s
             .threads
@@ -799,5 +802,68 @@ impl Lower<'_> {
         self.exchange_barrier(c);
         let rhs = self.s.m.i32(cmp_rhs);
         Ok(self.s.m.cmp(c, cmp_pred, combined, rhs))
+    }
+
+    /// [`Lower::lockstep_stay`] for lane pairs (`lockstep::lane_pairs`): lowered for a
+    /// 64-lane wave that is the whole console wave, so the decision is the wave's own (its
+    /// `any` and `all`, which the pairing takes over both lanes of each host thread), with
+    /// no group memory.
+    fn lane_pairs_stay(&mut self, gb: super::super::lockstep::GroupBranch) -> Result<V, Why> {
+        use super::super::lockstep::GroupCond;
+        let c = self.cur;
+        let i1 = self.s.t.i1;
+        self.s.flags |= flags::WAVE_OPS;
+        let any = |l: &mut Self, bit: V| l.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1, 113, &[bit]);
+        let all = |l: &mut Self, bit: V| l.s.op(c, "waveAllTrue", Attr::NoUnwind, i1, 114, &[bit]);
+        let not = |l: &mut Self, v: V| {
+            let t = l.s.m.bool(true);
+            l.s.m.bin(c, Bin::Xor, v, t)
+        };
+        Ok(match gb.cond {
+            GroupCond::Const(v) => self.s.m.bool(v),
+            GroupCond::AnyTrue(vcc) => {
+                let active = self.boolean(gb.exec, c)?;
+                let v = self.boolean(vcc, c)?;
+                let hit = self.s.m.bin(c, Bin::And, active, v);
+                any(self, hit)
+            }
+            GroupCond::ScalarStay { when, invert } => {
+                let active = self.boolean(gb.exec, c)?;
+                let v = self.boolean(when, c)?;
+                let stay = if invert { not(self, v) } else { v };
+                let hit = self.s.m.bin(c, Bin::And, active, stay);
+                any(self, hit)
+            }
+            GroupCond::ActiveAndNoneTrue(vcc) => {
+                let active = self.boolean(gb.exec, c)?;
+                let v = self.boolean(vcc, c)?;
+                let hit = self.s.m.bin(c, Bin::And, active, v);
+                let some = any(self, active);
+                let none = any(self, hit);
+                let none = not(self, none);
+                self.s.m.bin(c, Bin::And, some, none)
+            }
+            GroupCond::AnyTrueUnmasked(bit) => {
+                let b = self.boolean(bit, c)?;
+                any(self, b)
+            }
+            GroupCond::NoneTrue(bit) => {
+                let b = self.boolean(bit, c)?;
+                let some = any(self, b);
+                not(self, some)
+            }
+            GroupCond::AllTrue(bit) => {
+                let b = self.boolean(bit, c)?;
+                all(self, b)
+            }
+            GroupCond::LaneZero(bit) => {
+                let b = self.boolean(bit, c)?;
+                let i32t = self.s.t.i32;
+                let w = self.s.m.cast(c, Cast::ZExt, b, i32t);
+                let zero = self.s.m.i32(0);
+                let at = self.read_lane(w, zero);
+                self.s.m.cmp(c, pred::NE, at, zero)
+            }
+        })
     }
 }

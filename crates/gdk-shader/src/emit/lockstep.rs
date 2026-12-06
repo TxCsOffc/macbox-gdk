@@ -109,6 +109,9 @@ pub(crate) struct Plan {
     /// Whether `barriers` already order all intra-wave LDS accesses of a
     /// one-wave group (so `Lower::new` marks LDS as synced).
     pub syncs_lds: bool,
+    /// Lane pairs ([`lane_pairs`]): lowered for 64-lane waves, each branch decided by the
+    /// console wave alone, then paired.
+    pub lane_pairs: bool,
 }
 
 /// `input`'s program translated with single-console-wave regions lowered in
@@ -147,10 +150,31 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return None;
     }
 
-    if threads <= 64 {
-        return one_wave_exact(input, options, cs, threads);
-    }
+    let found = if threads <= 64 {
+        one_wave_exact(input, options, cs, threads, false)
+    } else {
+        spine_exact(input, options, cs)
+    };
+    found.or_else(|| lane_pairs(input, options, cs, threads))
+}
 
+/// [`exact`] for a group of several console waves: the skips that select one console wave
+/// run in group lockstep.
+fn spine_exact(
+    input: &EmitInput<'_>,
+    options: Options,
+    cs: &crate::native::ComputeIo,
+) -> Option<HostShader> {
+    let native = input.native;
+    let strict_opts = |local: bool| Options {
+        halves_local: local,
+        halves_shared_lds: if !options.halves_whole_wave_no_lds {
+            local
+        } else {
+            options.halves_shared_lds
+        },
+        ..options
+    };
     // Find which blocks still need cross-half hand-overs.
     let (made, wanted) =
         lower::exchanges_wanted(|| emit_form_with(input, strict_opts(true), None, None));
@@ -198,6 +222,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: false,
+        lane_pairs: false,
     };
     let mut branch_specs: Vec<(usize, usize, usize)> = Vec::new();
     let mut lockstep_branch_flags = vec![false; n];
@@ -319,6 +344,7 @@ fn one_wave_exact(
     options: Options,
     cs: &crate::native::ComputeIo,
     threads: u32,
+    pairs: bool,
 ) -> Option<HostShader> {
     let p = input.p;
     let n = p.blocks.len();
@@ -402,7 +428,14 @@ fn one_wave_exact(
             }
         }
     }
-    let mut phi_unsafe: Set<Value> = per_lane_scalar.iter().chain(&mask_scc).copied().collect();
+    // In lane-pairs mode (`pairs == true`), `_b64` mask ops lower their SCC
+    // directly via `waveAnyTrue(result_mask)` as a wave-uniform `i1`, so a
+    // scalar SCC phi receiving such an SCC is exact rather than `phi_unsafe`.
+    let mut phi_unsafe: Set<Value> = if pairs {
+        per_lane_scalar.clone()
+    } else {
+        per_lane_scalar.iter().chain(&mask_scc).copied().collect()
+    };
     loop {
         let mut changed = false;
         for (b, block) in p.blocks.iter().enumerate() {
@@ -481,6 +514,7 @@ fn one_wave_exact(
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: cs.lds_bytes() > 0,
+        lane_pairs: false,
     };
 
     // Classify every reachable branch block.
@@ -621,14 +655,27 @@ fn one_wave_exact(
         }
     }
 
-    let strict = Options {
-        halves_local: false,
-        halves_shared_lds: if !options.halves_whole_wave_no_lds {
-            false
-        } else {
-            options.halves_shared_lds
-        },
-        ..options
+    let strict = if pairs {
+        // Lowered as for a host of 64-lane waves: each lockstep branch is the console wave's
+        // own decision, and the module is then paired (`Lower::lockstep_stay`, `pair_lanes`).
+        plan.lane_pairs = true;
+        plan.barriers.clear();
+        Options {
+            host_wave32: false,
+            halves_local: false,
+            halves_shared_lds: false,
+            ..options
+        }
+    } else {
+        Options {
+            halves_local: false,
+            halves_shared_lds: if !options.halves_whole_wave_no_lds {
+                false
+            } else {
+                options.halves_shared_lds
+            },
+            ..options
+        }
     };
     let form = EmitInput {
         c: input.c,
@@ -639,6 +686,112 @@ fn one_wave_exact(
         res: &res,
     };
     emit_form_with(&form, strict, None, Some(&plan)).ok()
+}
+
+thread_local! {
+    /// Programs this thread translated as lane pairs since [`take_paired`].
+    static PAIRED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Programs this thread translated as lane pairs ([`lane_pairs`]) since the last call.
+pub(super) fn take_paired() -> u32 {
+    PAIRED.replace(0)
+}
+
+/// Lane pairs first, before the other forms, for a program the per-lane form would change:
+/// one with a branch the console wave takes as a whole on its lanes' data
+/// ([`wave_decided`]). The per-lane form sends each lane its own way there (a lane takes the
+/// branch when its own bit holds), where the console sends the whole wave one way when some
+/// lane's (or every lane's) bit holds, with EXEC as it was; where the lanes disagree, a
+/// lane computes what the other side computes. The other forms translate such a program
+/// without a refusal, so it never reaches [`lane_pairs`] from [`exact`].
+pub(super) fn wave_decided_pairs(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
+    let native = input.native;
+    if !(options.lane_pairs && options.host_wave32 && native.wave64 && native.stage == HwStage::Cs) {
+        return None;
+    }
+    let StageIo::Cs(cs) = &native.io else {
+        return None;
+    };
+    let threads: u32 = cs.threads.iter().product();
+    if threads == 0 || !threads.is_multiple_of(64) || threads > 1024 {
+        return None;
+    }
+    if !wave_decided(input.p, input.st) {
+        return None;
+    }
+    lane_pairs(input, options, cs, threads)
+}
+
+/// Whether `p` has a branch the console wave takes as a whole on its lanes' data:
+/// `s_cbranch_vccz` or `vccnz` on a lane mask, or `s_cbranch_scc0` or `scc1` on the SCC of a
+/// scalar operation on a lane mask (`s_cmp` of a ballot, `s_and_b64` of a compare). A branch
+/// on EXEC (`execz`, `execnz`) is not one: its lanes outside EXEC do nothing either way.
+fn wave_decided(p: &ir::Program, st: &Structured) -> bool {
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let mut defs: Map<Value, (usize, usize)> = Map::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, (b, i));
+            }
+        }
+    }
+    p.blocks.iter().any(|block| {
+        if !matches!(block.exit, Exit::Branch { .. }) {
+            return false;
+        }
+        let Some(last) = block.insts.last() else {
+            return false;
+        };
+        match last.name() {
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => last.read(Reg::S(VCC)).is_some_and(|v| {
+                st.masks.get(&v).is_some_and(|&m| m != Bool::TRUE && m != Bool::FALSE)
+            }),
+            "s_cbranch_scc0" | "s_cbranch_scc1" => last.read(Reg::Scc).and_then(|scc| defs.get(&scc)).is_some_and(|&(db, di)| {
+                let def = &p.blocks[db].insts[di];
+                matches!(def.fields, Fields::Sop { .. })
+                    && def.reads.iter().any(|&(r, v)| matches!(r, Reg::S(_)) && is_mask(v))
+            }),
+            _ => false,
+        }
+    })
+}
+
+/// [`lane_pairs`] alone, whatever the other forms make of the program (tests).
+#[cfg(test)]
+pub(super) fn lane_pairs_alone(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
+    let StageIo::Cs(cs) = &input.native.io else {
+        return None;
+    };
+    lane_pairs(input, options, cs, cs.threads.iter().product())
+}
+
+/// Lane pairs (after larp's `lane_pairs`, GPL-3.0): a console wave64 compute program that
+/// no other exact form takes, lowered as the console runs it, the whole wave taking every
+/// branch together ([`one_wave_exact`]'s plan, each decision the console wave's own), as
+/// for a host of 64-lane waves; the module is then rewritten so that each host thread
+/// carries console lanes `n` and `n + 32` ([`super::shader::Shader::pair_lanes`]). A host
+/// wave of 32 then is a whole console wave: its ballots, reductions and lane reads are the
+/// console's, with no group memory and no barrier. For groups of whole console waves that
+/// use no LDS (the console waves of a group then share nothing). The rewrite refuses what
+/// it cannot pair (a wave operation under a per-lane branch, a per-lane loop), and the
+/// program keeps its other forms.
+fn lane_pairs(
+    input: &EmitInput<'_>,
+    options: Options,
+    cs: &crate::native::ComputeIo,
+    threads: u32,
+) -> Option<HostShader> {
+    // (group memory in a group of one console wave only: `bitcode::pairs`)
+    if !options.lane_pairs || !threads.is_multiple_of(64) {
+        return None;
+    }
+    let r = one_wave_exact(input, options, cs, threads, true);
+    if r.is_some() {
+        PAIRED.set(PAIRED.get() + 1);
+    }
+    r
 }
 
 /// Reverse-postorder index per block (`usize::MAX` if unreachable).

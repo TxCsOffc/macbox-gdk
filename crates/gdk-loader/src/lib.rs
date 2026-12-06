@@ -39,6 +39,7 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+pub mod hooks;
 #[cfg(windows)]
 mod clzero;
 #[cfg(windows)]

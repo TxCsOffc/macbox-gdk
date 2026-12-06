@@ -36,7 +36,6 @@ pub(crate) enum Call {
     Wait = 8,
     Texture = 9,
     Sampler = 10,
-    #[cfg(test)]
     Region = 11,
     Graphics = 12,
     Depth = 13,
@@ -328,7 +327,6 @@ pub(crate) struct ArchiveStatsArgs {
     pub(crate) rename_failures: u64,
 }
 
-#[cfg(test)]
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct RegionArgs {

@@ -1691,10 +1691,60 @@ impl<'a> Tracer<'a> {
         };
         let mut skips = known.clone();
         skips.extend([(lanes.reach[site.0], true), (guard, false)]);
-        if meet(lanes, &skips) {
-            return Err("a per-lane descriptor written where some lanes may keep the old one");
+        if !meet(lanes, &skips) {
+            return Ok(());
         }
-        Ok(())
+        // Under lockstep structuring, a shrinking loop EXEC phi (such as a
+        // waterfall loop `exec_phi = phi(entry, exec_phi & !matched)`) does
+        // not narrow `reach`, so `known` holds `Atom::Phi(v) = true` without
+        // its entry upper bound. If every non-shrinking incoming arm of a
+        // true phi atom in `known` implies `guard`, then by induction every
+        // active lane of the loop implies `guard`.
+        for &(b, val) in known {
+            if !val {
+                continue;
+            }
+            for atom in lanes.bools.support(b) {
+                let crate::structure::Atom::Phi(phi_v) = atom else { continue };
+                if lanes.bools.decides(known, atom) != Some(true) {
+                    continue;
+                }
+                let Some((pb, pi)) = self.phis[phi_v.0 as usize] else {
+                    continue;
+                };
+                let Some(&phi_bool) = lanes.masks.get(&phi_v) else {
+                    continue;
+                };
+                let phi = &self.p.blocks[pb].phis[pi];
+                let mut has_entry = false;
+                let mut has_shrink = false;
+                let mut entries_imply_guard = true;
+                for &arg in &phi.args {
+                    let Some(&arm) = lanes
+                        .masks
+                        .get(&arg)
+                        .or_else(|| lanes.joined.get(&arg))
+                        .or_else(|| lanes.other.get(&arg))
+                    else {
+                        entries_imply_guard = false;
+                        break;
+                    };
+                    if !lanes.bools.meet(&[(arm, true), (phi_bool, false)]) {
+                        has_shrink = true;
+                    } else {
+                        has_entry = true;
+                        if lanes.bools.meet(&[(arm, true), (guard, false)]) {
+                            entries_imply_guard = false;
+                            break;
+                        }
+                    }
+                }
+                if has_entry && has_shrink && entries_imply_guard {
+                    return Ok(());
+                }
+            }
+        }
+        Err("a per-lane descriptor written where some lanes may keep the old one")
     }
 
     /// The source of descriptor dwords each lane holds its own of (a

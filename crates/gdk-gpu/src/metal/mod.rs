@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(all(test, macbox_dxc_metal))]
 use bridge::ArchiveStatsArgs;
-#[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{
     Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs, WaitArgs,
@@ -39,6 +38,8 @@ pub(crate) fn on() -> bool {
         let on = std::env::var("MACBOX_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
         if on {
             tracing::info!("MACBOX_GPU=metal: native Metal backend enabled (D3D12 host disabled)");
+            // mac: the title's quad sample mask is honoured here (says so once).
+            let _ = crate::quad_mask::on();
         }
         on
     })
@@ -406,7 +407,6 @@ impl Metal {
 
     /// Copies a 2D region of level 0, slice 0 of a shared texture from
     /// (`upload`) or into `memory`, rows `row_bytes` apart, on the CPU.
-    #[cfg(test)]
     pub(crate) fn texture_region(&self, texture: Handle, upload: bool, size: (u32, u32), memory: *mut u8, row_bytes: usize) {
         let mut a = RegionArgs {
             texture,
@@ -558,8 +558,11 @@ impl Metal {
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            crate::dxr::log();
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);
+            // mac: `MACBOX_MASK_COUNT=1`'s lines, with it only.
+            crate::mask_count::log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -577,10 +580,15 @@ impl Metal {
                 wraps,
                 stale_binds = texture::take_stale_binds(),
                 late_entries = crate::descriptor::metal::take_late_writes(),
+                null_slots = ?crate::descriptor::metal::take_null_reasons(),
+                slot_verify_checked_stale_never_made_behind_reused_released_other = ?crate::descriptor::metal::take_verify(),
+                tex_zero_uploads_textures_kib_firstempty = ?texture::take_zero_uploads(),
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
                 dropped = ?crate::list::metal::dropped(),
+                unrun = ?crate::list::metal::take_unrun(),
+                viewports = %crate::list::metal::take_viewport_draws(),
                 skipped = crate::pipeline::take_pending_skips(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),

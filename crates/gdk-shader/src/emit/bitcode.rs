@@ -12,6 +12,7 @@ use crate::structure::Map;
 /// Mac: the clean-up passes over a finished module (from staged-copy), off
 /// unless `emit::Options::shader_clean` asks for them.
 pub(crate) mod opt;
+pub(super) mod pairs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -640,6 +641,82 @@ impl Module {
             }
         }
         blocks
+    }
+
+    /// The names of the calls [`Module::write`] writes, in the order it
+    /// writes them (blocks in layout order).
+    #[cfg(test)]
+    pub fn written_call_names(&self) -> Vec<String> {
+        let plan = self.plan();
+        let mut names = Vec::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if plan.live[i as usize]
+                    && let Op::Call(f, _) = &self.insts[i as usize].op
+                {
+                    names.push(self.funcs[*f as usize].name.clone());
+                }
+            }
+        }
+        names
+    }
+
+    /// The operands (the opcode first) of each written call of functions
+    /// named `name`.
+    #[cfg(test)]
+    pub fn written_call_operands(&self, name: &str) -> Vec<Vec<V>> {
+        let plan = self.plan();
+        let mut out = Vec::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if plan.live[i as usize]
+                    && let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name == name
+                {
+                    out.push(args.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// `v` run on a CPU as a 32-bit value (an i1 as 0 or 1, a float as its
+    /// bits) over integer `and`, `or`, shifts, equality and float to unsigned
+    /// conversion; a call is `call(name, operands evaluated)`. Panics on any
+    /// other operation: for expressions of the translator's own making.
+    #[cfg(test)]
+    pub fn eval(&self, v: V, call: &dyn Fn(&str, &[u32]) -> u32) -> u32 {
+        let i = match v {
+            V::Const(c) => {
+                return match &self.consts[c as usize].1 {
+                    Const::Int(x) => *x as u32,
+                    Const::Float(bits) => *bits,
+                    Const::Undef => 0,
+                    Const::Aggregate(_) => panic!("eval: an aggregate"),
+                };
+            }
+            V::Inst(i) => i,
+            other => panic!("eval: {other:?}"),
+        };
+        match &self.insts[i as usize].op {
+            Op::Bin(b, x, y) => {
+                let (x, y) = (self.eval(*x, call), self.eval(*y, call));
+                match b {
+                    Bin::And => x & y,
+                    Bin::Or => x | y,
+                    Bin::Shl => x << y,
+                    Bin::LShr => x >> y,
+                    other => panic!("eval: {other:?}"),
+                }
+            }
+            Op::Cast(Cast::FpToUi, x) => f32::from_bits(self.eval(*x, call)) as u32,
+            Op::Cmp(pred::EQ, x, y) => u32::from(self.eval(*x, call) == self.eval(*y, call)),
+            Op::Call(f, args) => {
+                let args: Vec<u32> = args.iter().map(|&a| self.eval(a, call)).collect();
+                call(&self.funcs[*f as usize].name, &args)
+            }
+            other => panic!("eval: {other:?}"),
+        }
     }
 
     /// Count calls reached only through one arm of a runtime branch.

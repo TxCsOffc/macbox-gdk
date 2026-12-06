@@ -1692,11 +1692,14 @@ extern "system" fn depth_order(this: This, first: u64, second: u64) {
 }
 
 /// `OMSetSampleMaskX(mask)`, 0x470 in newer lists (the console SDK's
-/// name): a sample mask over a quad of pixels. shortcut: ignored (every
-/// sample written; see [`NEWER_METHODS`]). mac: its argument logged with
-/// `MACBOX_DEPTH_TOUCH_LOG=1` (`crate::depth_touch`), counted per list
-/// with the draws under it with `MACBOX_MASK_COUNT=1` (`crate::mask_count`),
-/// and masks that leave samples out counted with `MACBOX_SYNC_CENSUS=1`.
+/// name): a sample mask over a quad of pixels. mac: the Metal lists honour
+/// it (`metal::sample_mask_x`, which calls this for the diagnostics:
+/// `crate::quad_mask`; `MACBOX_QUAD_MASK=0` ignores it). shortcut: the host
+/// D3D12 lists ignore it (every sample written; see [`NEWER_METHODS`]).
+/// Its argument is logged with `MACBOX_DEPTH_TOUCH_LOG=1`
+/// (`crate::depth_touch`), counted per list with the draws under it with
+/// `MACBOX_MASK_COUNT=1` (`crate::mask_count`), and masks that leave samples
+/// out counted with `MACBOX_SYNC_CENSUS=1`.
 #[inline(never)]
 extern "system" fn sample_mask_x(this: This, mask: u64) {
     if crate::mask_count::on() {
@@ -2292,8 +2295,9 @@ const fn newer_slot(slot: usize) -> usize {
 /// and 40-byte buffer barriers. 0x470 `(u64)`,
 /// called from a console title's state flush: the console SDK's header
 /// names it `OMSetSampleMaskX`, a sample mask over a quad of pixels
-/// (`cargo xtask gdk-slots`). shortcut: ignored, so every sample is
-/// written; that is wrong only for a mask that leaves some out.
+/// (`cargo xtask gdk-slots`). shortcut: ignored on the host D3D12 lists, so
+/// every sample is written; that is wrong only for a mask that leaves some
+/// out. The Metal lists honour it (`metal::table`).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
     (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),

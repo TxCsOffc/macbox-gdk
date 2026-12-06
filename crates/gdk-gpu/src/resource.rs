@@ -2963,7 +2963,31 @@ extern "system" fn resource_release(this: This) -> u32 {
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(not(windows))]
+    let _ = read;
+    // A texture the GPU may write, Mapped to be read (a null range reads
+    // it all; an empty one reads nothing): its kind copied back from now
+    // on (`MACBOX_MAP_BACK=1`, `crate::texback`). On the console the CPU
+    // reads what the GPU wrote in the same memory.
+    #[cfg(windows)]
+    if !out.is_null() && crate::texback::map_back() {
+        const RENDER_TARGET: u32 = 1;
+        let reads = if read.is_null() {
+            true
+        } else {
+            // SAFETY: a non-null read range is a `D3D12_RANGE` (begin, end).
+            let range = unsafe { read.cast::<[usize; 2]>().read_unaligned() };
+            range[1] > range[0]
+        };
+        let flags = resource(this).desc.flags;
+        if reads
+            && flags & (RENDER_TARGET | UNORDERED) != 0
+            && let Some(kind) = texture_kind(this)
+        {
+            crate::texback::mapped_for_read(kind, flags);
+        }
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };

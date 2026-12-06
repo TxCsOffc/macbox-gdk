@@ -38,6 +38,7 @@ MACBOX_METAL_CACHE=/path/to/metal-cache \
 # Common tuning / debug switches
 MACBOX_METAL_FPS_OVERLAY=0               # hide the FPS overlay
 MACBOX_WINDOW_MAX=1280x720               # cap window size
+MACBOX_DISPLAY_MODE=1920x1080            # display mode the title sees (default 3840x2160)
 MACBOX_FIDELITYFX_METALFX=spatial        # temporal (default), spatial, or bilinear
 MACBOX_LOG=info MACBOX_METAL_STATS=1     # print per-frame GPU/CPU/memory stats
 ```

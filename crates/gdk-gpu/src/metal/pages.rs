@@ -179,6 +179,9 @@ struct Named {
     len: u64,
     /// True once at least one page owned by this wrap was exposed in a page table.
     exposed: bool,
+    /// True once the wrap was detached from page-table ownership while its pair
+    /// slot stays live for in-flight GPU work until [`unmap_pair`] clears it.
+    detached: bool,
 }
 
 /// One block's pages past the null block: who holds each, and how many
@@ -313,7 +316,7 @@ impl Owners {
             return None;
         }
         let id = (word & 0xffff_ffff) as u32 - 1;
-        self.ids[id as usize].map(|n| (id, n.va))
+        self.ids[id as usize].filter(|n| !n.detached).map(|n| (id, n.va))
     }
 
     fn own(&mut self, entry: usize, owner: Option<(u32, u32)>) {
@@ -414,7 +417,7 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false });
+    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false, detached: false });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -427,6 +430,31 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
     Some(id)
 }
 
+/// Detaches wrap `id` (`len` bytes at `va`) from page-table ownership without
+/// zeroing its descriptor-heap pair slot yet: the pages it held go to the wrap
+/// `best` finds holding most of each (else to none), while `t.pair(id)` stays
+/// live for in-flight GPU work until [`unmap_pair`] clears it once the GPU has
+/// finished. Returns `(was_live, was_exposed)`.
+pub(crate) fn detach(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Option<(u32, u32)>) -> (bool, bool) {
+    let mut o = owners();
+    let Some(was) = o.ids.get(id as usize).copied().flatten().filter(|n| !n.detached) else {
+        return (false, false);
+    };
+    if let Some(Some(n)) = o.ids.get_mut(id as usize) {
+        n.detached = true;
+    }
+    for (page, _) in pages(va, len) {
+        let Some(entry) = o.entry(page, false) else { continue };
+        if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
+            let start = page << PAGE_SHIFT;
+            let next = best(start, start + (1 << PAGE_SHIFT))
+                .filter(|(other, _)| o.ids.get(*other as usize).is_some_and(|n| n.is_some_and(|n| !n.detached)));
+            o.own(entry, next);
+        }
+    }
+    (true, was.exposed)
+}
+
 /// Wrap `id` (`len` bytes at `va`) is gone: the pages it held go to the
 /// wrap `best` finds holding most of each (page start and end, from the
 /// wraps left: its id and the bytes of the page it holds), else to none,
@@ -434,24 +462,14 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
 /// means the caller must return `id` via [`free_ids`]; `was_exposed` means
 /// at least one page of this wrap was named in a page table so in-flight
 /// GPU shaders may have indexed it.
+#[cfg(test)]
 pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Option<(u32, u32)>) -> (bool, bool) {
-    let mut o = owners();
-    let Some(was) = o.ids.get(id as usize).copied().flatten() else {
+    let (live, exposed) = detach(id, va, len, best);
+    if !live {
         return (false, false);
-    };
-    for (page, _) in pages(va, len) {
-        let Some(entry) = o.entry(page, false) else { continue };
-        if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
-            let start = page << PAGE_SHIFT;
-            let next = best(start, start + (1 << PAGE_SHIFT)).filter(|(other, _)| o.ids.get(*other as usize).is_some_and(Option::is_some));
-            o.own(entry, next);
-        }
     }
-    o.ids[id as usize] = None;
-    for t in o.live() {
-        t.pair(id, 0, 0);
-    }
-    (true, was.exposed)
+    let _ = unmap_pair(id);
+    (true, exposed)
 }
 
 /// Allocates a descriptor-heap pair slot (`len` bytes at GPU address `gpu`)
@@ -467,7 +485,7 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true });
+    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true, detached: false });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -512,7 +530,7 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
         t.set(region, block);
     }
     for (id, named) in o.ids.iter().enumerate() {
-        let n = named.unwrap_or(Named { va: 0, gpu: 0, len: 0, exposed: false });
+        let n = named.unwrap_or(Named { va: 0, gpu: 0, len: 0, exposed: false, detached: false });
         t.pair(id as u32, n.gpu, n.len);
     }
     for b in 0..o.blocks.len() {
@@ -711,5 +729,34 @@ mod tests {
         let none = gdk_shader::emit::VIEW_MARK_NONE;
         assert_eq!(words, [none, 0, none, 0, none, 0]);
         assert!(view_writes().is_some());
+    }
+
+    #[test]
+    fn detach_keeps_pair_live_until_unmap_pair_and_hands_pages_to_remnant() {
+        let Some(mut entries) = Some(vec![Entry::default(); PAIR_ENTRIES as usize + 4]) else { return };
+        let Some(t) = table(entries.as_mut_ptr(), 4) else {
+            println!("SKIPPED detach_keeps_pair_live_until_unmap_pair_and_hands_pages_to_remnant: no Metal bridge");
+            return;
+        };
+        let va = 0x76_0000_0000u64;
+        name_buffer(va, 2 << 16);
+        let old_id = added(va, 2 << 16, 0x1000_0000).expect("old id");
+        let rem_id = added(va, 1 << 16, 0x1000_0000).expect("remnant id");
+        // Detach old_id while handing page 0 to rem_id and page 1 to none.
+        let (live, exposed) = detach(old_id, va, 2 << 16, |lo, _hi| (lo == va).then_some((rem_id, 1 << 16)));
+        assert!(live && exposed, "old wrap was live and exposed");
+        // old_id's pair stays live for in-flight GPU work until unmap_pair runs.
+        assert_eq!(entries[4 + 2 * old_id as usize].gpu, 0x1000_0000, "detached pair stays live");
+        assert_eq!(entries[4 + 2 * old_id as usize].metadata, 2 << 16);
+        // Once unmap_pair runs, old_id's pair is cleared and the id can be freed.
+        assert!(unmap_pair(old_id));
+        assert_eq!(entries[4 + 2 * old_id as usize].gpu, 0, "cleared after unmap_pair");
+        free_ids(&[old_id]);
+        let (rem_live, _) = unmap(rem_id, va, 1 << 16, |_, _| None);
+        assert!(rem_live);
+        free_ids(&[rem_id]);
+        buffer_released(va, 2 << 16);
+        forget(&t);
+        drop(t);
     }
 }

@@ -38,6 +38,7 @@ pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
 mod mesh;
+mod quad_mask;
 mod quad_swap;
 mod thread_counts;
 mod together;
@@ -193,6 +194,9 @@ pub(crate) struct Lowered {
     /// mask of the dwords each reads.
     #[cfg(test)]
     pub raw_load_args: Vec<(Option<u32>, Option<u32>)>,
+    /// The names of the calls the module writes, in order.
+    #[cfg(test)]
+    pub calls: Vec<String>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -835,6 +839,10 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        // A quad mask variant reads `SV_Position` (`quad_mask`).
+        if s.pixel && x.mac.quad_mask {
+            quad_mask::declare_position(&mut s.inputs);
+        }
         if let Some(keep) = keep {
             if x.native.stage == HwStage::Ps {
                 prune_signature(&mut s.inputs, keep);
@@ -939,7 +947,10 @@ impl<'a> Lower<'a> {
                                             .contains(&val)
                                     }))
                         )
-                }));
+                }))
+                // Lane pairs: the pairing numbers the threads by the console's lanes, and
+                // knows a thread by its flat index and lane only.
+                || lockstep.is_some_and(|l| l.lane_pairs);
             let one_wave = group <= wave;
             // The console's one wave is several host waves: LDS no longer
             // passes between its lanes without a barrier.
@@ -1470,6 +1481,7 @@ impl<'a> Lower<'a> {
             args.push(self.s.m.i32(4));
             self.s
                 .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            self.tail_store(h, off, &vals[..usize::from(n)]);
             let bytes = self.s.m.i32(4 * u32::from(n));
             self.mark_view_write(h, off, bytes, None);
             self.end_guarded(at, &[]);
@@ -1840,6 +1852,10 @@ impl<'a> Lower<'a> {
         if p.thread_counts {
             self.launched();
         }
+        // The quad mask variant kills the pixels the draw leaves out first.
+        if self.quad_masked() {
+            self.kill_by_quad_mask();
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -1911,6 +1927,10 @@ impl<'a> Lower<'a> {
         }
         self.fill_phis()?;
         self.early_depth_flag();
+        // Lane pairs (`lockstep::lane_pairs`): the 64-lane module paired for 32-lane waves.
+        if self.lockstep.is_some_and(|l| l.lane_pairs) {
+            self.s.pair_lanes(1 | 8).map_err(|w| unsupported(0, w))?;
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2046,6 +2066,8 @@ impl<'a> Lower<'a> {
             guarded_half_decodes: self.s.m.guarded_call_count("dx.op.legacyF16ToF32"),
             #[cfg(test)]
             raw_load_args,
+            #[cfg(test)]
+            calls: self.s.m.written_call_names(),
             dxil: {
                 if let Some(keep) = self.keep {
                     mesh::renumber_rows(&mut self.s.inputs, keep);
@@ -2771,6 +2793,41 @@ impl<'a> Lower<'a> {
 
     fn as_int(&mut self, f: V) -> V {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
+    }
+
+    /// A float a pixel program exports to a colour target, or a store
+    /// writes to a typed image or buffer, with NaN made 0 and an infinity
+    /// ±65504, where [`Mac::nan_guard`] has `part` (after longroad's guard,
+    /// from willy's build after Neptune-VE): one bad value then does not stay
+    /// in a history the title blends into each frame. Colour exports guard
+    /// every NaN; stores only the default quiet NaN (`0x7FC00000`, either
+    /// sign) and the infinities, as a typed store may carry an integer's
+    /// bits and other NaN patterns are common integers.
+    pub(crate) fn nan_guard(&mut self, f: V, part: u32) -> V {
+        if self.x.mac.nan_guard & part == 0 {
+            return f;
+        }
+        let strict = part == super::nan_guard::EXPORTS;
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mag = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mag);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let nan = if strict {
+            self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
+        } else {
+            let quiet = self.s.m.i32(0x7FC0_0000);
+            self.s.m.cmp(c, pred::EQ, abs, quiet)
+        };
+        let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+        let sign_bit = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
+        let big = self.s.m.i32(65504f32.to_bits());
+        let held = self.s.m.bin(c, Bin::Or, sign, big);
+        let zero = self.s.m.i32(0);
+        let x = self.s.m.select(c, inf, held, bits);
+        let x = self.s.m.select(c, nan, zero, x);
+        self.s.m.cast(c, Cast::Bitcast, x, self.s.t.f32)
     }
 
     /// The SDWA operand selection of source `k`: a byte or word of the
@@ -3849,6 +3906,35 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, helper, own, first)
     }
 
+    /// `x` in the console's first lane of `inst`'s EXEC, for lane pairs
+    /// (`lockstep::lane_pairs`), where every lane of the 64-lane wave runs the block: the
+    /// lowest bit of EXEC's ballot (lane 0 when none is set; the read is then not used).
+    fn paired_first(&mut self, inst: &Inst, x: V) -> Result<V, Why> {
+        const UNKNOWN: Why = "lane pairs: a first-lane read under an EXEC not tracked";
+        let exec = inst.read(Reg::S(EXEC)).ok_or(UNKNOWN)?;
+        let &m = self.x.st.masks.get(&exec).ok_or(UNKNOWN)?;
+        let zero = self.s.m.i32(0);
+        if m == Bool::TRUE {
+            return Ok(self.read_lane(x, zero));
+        }
+        let c = self.cur;
+        let bit = self.boolean(m, c)?;
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let k32 = self.s.m.i32(32);
+        let flo = self.unary_bits(c, 32, lo);
+        let fhi = self.unary_bits(c, 32, hi);
+        let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+        let none_hi = self.s.m.cmp(c, pred::EQ, hi, zero);
+        let fhi = self.s.m.select(c, none_hi, zero, fhi);
+        let some_lo = self.s.m.cmp(c, pred::NE, lo, zero);
+        let first = self.s.m.select(c, some_lo, flo, fhi);
+        Ok(self.read_lane(x, first))
+    }
+
     fn read_lane(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,
@@ -4455,6 +4541,28 @@ impl<'a> Lower<'a> {
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
         if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+            // In lane-pairs lockstep mode, the whole 64-lane wave runs every
+            // scalar block together, so the SCC of a 64-bit mask operation
+            // ("result != 0") is exact as `waveAnyTrue(result_mask)`.
+            if self.lockstep.is_some_and(|l| l.lane_pairs)
+                && name.ends_with("_b64")
+                && let Some(scc_v) = scc
+                && let Some(mask_v) = inst.write(Reg::S(EXEC)).or(lo)
+                && let Some(&m) = self.x.st.masks.get(&mask_v)
+            {
+                let c = self.cur;
+                let bit = self.boolean(m, c)?;
+                let any = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, self.s.t.i1, 113, &[bit]);
+                self.s.flags |= flags::WAVE_OPS;
+                for &(reg, v) in &inst.writes {
+                    if reg == Reg::Scc && v == scc_v {
+                        self.vals.insert(v, Val::Bit(any));
+                    } else {
+                        self.vals.insert(v, Val::Missing(LANE_MASK));
+                    }
+                }
+                return Ok(());
+            }
             return Err(LANE_MASK);
         }
         if matches!(
@@ -5767,7 +5875,9 @@ impl<'a> Lower<'a> {
             self.mark_memory_bit(bitmap, second);
             self.end_guarded(at, &[]);
         }
-        if !write && bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page {
+        if bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page {
+            // Reads and writes alike: a write's dwords on the next page are
+            // stored through that page's copy ([`Lower::tail_store`]).
             self.page_tail(lo, hi, bytes, e.handle, e.offset, active);
         }
         (e.handle, e.offset)
@@ -7830,6 +7940,12 @@ impl<'a> Lower<'a> {
                     self.same_half(halves::FIRST_ACROSS)?;
                 }
                 let a = s(self, 0)?;
+                // Lane pairs: every lane of the wave runs here, so the console's first lane
+                // is the lowest of EXEC, not the host's first.
+                if self.lockstep.is_some_and(|l| l.lane_pairs) {
+                    let r = self.paired_first(inst, a)?;
+                    return int(self, r);
+                }
                 // shortcut: without console lanes, the first lane of the host
                 // wave (whose waves are the driver's choice): the console's
                 // where the value is the same in every lane, what the compiler
@@ -9960,6 +10076,9 @@ impl<'a> Lower<'a> {
                 } else {
                     self.float_of(v)?
                 };
+                // Guarded ([`Self::nan_guard`]): the store's view is not
+                // known here, so the quiet NaN and infinities alone.
+                vals[usize::from(ch)] = self.nan_guard(vals[usize::from(ch)], super::nan_guard::IMAGES);
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
@@ -10910,8 +11029,11 @@ impl<'a> Lower<'a> {
                 let f = self.f16_to_f32(c, x);
                 x = self.as_int(f);
             }
+            let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            // A float colour target: every NaN is guarded ([`Self::nan_guard`]).
+            let target = !mesh && pixel && el.kind == 16 && el.comp == 9;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -10923,6 +11045,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            let x = if target { self.nan_guard(x, super::nan_guard::EXPORTS) } else { x };
             ready.push((id, col, suffix, x));
         }
         let thread = (mesh && !ready.is_empty()).then(|| self.mesh_thread());

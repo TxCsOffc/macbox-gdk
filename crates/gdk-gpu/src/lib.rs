@@ -58,8 +58,14 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+// mac: compacted sizes of the BVH builder answered at its call
+// (`MACBOX_BVH_SIZE_ANSWER`); its layouts are plain std, so their tests run
+// everywhere.
+#[cfg(any(windows, test))]
+pub mod dxr;
 // mac: `MACBOX_MASK_COUNT=1`, log only.
 mod mask_count;
+mod quad_mask;
 // mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.
 mod unwrapped_views;
 // mac: float clear values for integer render targets (D3D11.3 5.2.3.1);
@@ -283,6 +289,21 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
 pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     if metal::on() && !ranges.is_empty() {
         metal::memory::unwrap_deferred_batch(ranges)
+    } else {
+        None
+    }
+}
+
+/// Like [`metal_memory_unmapping_physical_batch`], also re-inserting untouched
+/// remnant slices `(at, len, handle, base_offset, gpu)` atomically before
+/// detaching page-table ownership so live pages never briefly transition through null.
+#[cfg(windows)]
+pub fn metal_memory_unmapping_physical_batch_with_remnants(
+    ranges: &[(usize, usize)],
+    remnants: &[(usize, usize, u64, usize, u64)],
+) -> Option<u64> {
+    if metal::on() && !ranges.is_empty() {
+        metal::memory::unwrap_deferred_batch_with_remnants(ranges, remnants)
     } else {
         None
     }

@@ -249,9 +249,10 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
+    let (width, height) = mode_size();
     let mode = Mode {
-        width: 3840,
-        height: 2160,
+        width,
+        height,
         refresh: [60, 1],
         format: 0,
         scanlines: 1, // progressive
@@ -261,6 +262,33 @@ extern "system" fn modes(
     // SAFETY: checked non-null; room for `count` >= 1 modes.
     unsafe { out.write(mode) };
     S_OK
+}
+
+/// The size of the one mode reported: 3840x2160, or `MACBOX_DISPLAY_MODE=WIDTHxHEIGHT` (a
+/// console on a smaller display: a title then sizes its output, and with it its rendering, to
+/// that display).
+fn mode_size() -> (u32, u32) {
+    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let value = std::env::var("MACBOX_DISPLAY_MODE").ok();
+        match value.as_deref().map(parse_size) {
+            None => (3840, 2160),
+            Some(Some(size)) => {
+                tracing::info!(width = size.0, height = size.1, "display mode reported to the title (MACBOX_DISPLAY_MODE)");
+                size
+            }
+            Some(None) => {
+                tracing::warn!(?value, "invalid MACBOX_DISPLAY_MODE (expected positive WIDTHxHEIGHT): 3840x2160");
+                (3840, 2160)
+            }
+        }
+    })
+}
+
+fn parse_size(value: &str) -> Option<(u32, u32)> {
+    let (w, h) = value.trim().split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// IUnknown 3, object 4, output 15 (12 as on PC, then 3 console ones).
@@ -275,6 +303,15 @@ static OUTPUT_FUNCTIONS: Table<32> = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_mode_sizes_parse() {
+        assert_eq!(parse_size("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_size(" 1920X1200 "), Some((1920, 1200)));
+        assert_eq!(parse_size("0x1080"), None);
+        assert_eq!(parse_size("1920"), None);
+        assert_eq!(parse_size("wide"), None);
+    }
     use crate::object::{E_NOINTERFACE, slot};
 
     type Query = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;

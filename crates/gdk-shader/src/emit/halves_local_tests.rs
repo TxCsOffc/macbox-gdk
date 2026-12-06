@@ -236,7 +236,7 @@ fn shared_lds() -> Vec<u32> {
 
 /// A program that stays within its halves: `v_mbcnt` of all lanes (the
 /// lane's number) and a lane write to lane 40.
-fn within_halves() -> Vec<u32> {
+pub(super) fn within_halves() -> Vec<u32> {
     let mut w = PROLOGUE.to_vec();
     w.extend([
         V16_IS_32_TIMES_V0,

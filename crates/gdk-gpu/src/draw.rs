@@ -639,6 +639,9 @@ impl State {
                 self.thread_counts.get(dword as usize).copied().unwrap_or(0)
             }
             (_, RootType::Other(gdk_shader::emit::USER_FRAME_SECONDS)) => 0,
+            // Every pixel of the quad (the quad sample mask is honoured on
+            // the Metal lists only, which make the variants that read it).
+            (_, RootType::Other(gdk_shader::emit::USER_QUAD_MASK)) => 0xF,
             (Some(Root::View(address)), RootType::Descriptor) if dword < 2 => {
                 (address >> (32 * dword)) as u32
             }

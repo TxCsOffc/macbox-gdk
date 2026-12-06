@@ -437,6 +437,15 @@ pub(crate) fn exclusive_sync() -> ExclusiveSync {
 }
 
 #[cfg(windows)]
+/// `MACBOX_VERIFY_SLOTS=1`: each sync compares a slice of the view heap's slots with
+/// the title's records ([`metal::MetalHeap::verify_slots`]; the frame line's
+/// `slot_verify`).
+#[cfg(windows)]
+fn verify_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_VERIFY_SLOTS").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 fn sync(ran: Option<&dyn Fn() -> bool>) {
     #[cfg(test)]
     let _shared_sync = (!EXCLUSIVE_SYNC.with(|flag| flag.get()))
@@ -702,6 +711,18 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
         }
         if told == reports::Told::Check && ran.is_none() {
             reports::clear_rest(start);
+        }
+    }
+    // After every heap's writes were taken: what the slots still show.
+    if verify_on() && crate::metal::on() {
+        for &(start, _, at) in heaps.iter() {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let heap = unsafe { &*(at as *const Heap) };
+            if let (Some(twin), Some(step)) = (heap.metal_made(), increment(heap.desc.kind))
+                && !heap.samplers()
+            {
+                twin.verify_slots(start, u64::from(step), 20_000);
+            }
         }
     }
 }
@@ -1528,6 +1549,28 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
     // the references taken on the others may be their last.
     let pin = ViewPin { view, held };
     all.then_some(pin)
+}
+
+/// Why [`view_at`] has no view for the record `(i, generation)`, for the slot
+/// check (`MACBOX_VERIFY_SLOTS`): "ok" when it has one.
+#[cfg(windows)]
+pub(super) fn view_status(i: u32, generation: u32) -> &'static str {
+    if inline::kind(generation) != 0 {
+        return if inline::view_of(i, generation).is_some() { "ok (inline)" } else { "inline record unknown" };
+    }
+    let views = views_read();
+    let Some((view, current)) = views.list.get(i as usize) else {
+        return "index past the table";
+    };
+    if *current != generation {
+        return "record reused by a newer view (generation differs)";
+    }
+    let gone = view
+        .resources()
+        .into_iter()
+        .filter(|&r| r != 0)
+        .any(|r| crate::object::refs(r as This) == 0);
+    if gone { "resource released" } else { "ok" }
 }
 
 /// Resolves a batch of `(index, generation)` records under at most one shared

@@ -370,6 +370,48 @@ static u64 last_serial;
 // ended in an error.
 static _Atomic u64 *completion_word;
 static _Atomic u64 *error_word;
+// The last serial finished, kept here as well so waits need no PE word, and
+// what `wait_serial` sleeps on. Command buffers used to signal a shared event
+// with their serial instead; each such signal made the driver wire the
+// process's whole residency set again (AGXIOSurfaceSharedEventCommandDescriptor
+// ::prepare -> IOGPUGroupMemory::wire), and with ~30 GiB resident that evicted
+// and re-wired GPU memory on every submission: 5-20 ms per submit, stalls of
+// 100-250 ms, the GPU idle. A plain MTLEvent or a completed handler costs
+// nothing of the kind (`MACBOX_METAL_SHARED_EVENT=1` brings the signal back).
+static _Atomic u64 completed_serial;
+static pthread_mutex_t completed_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t completed_cv = PTHREAD_COND_INITIALIZER;
+static int shared_event_signal;
+// The order the shared-event signal also kept: no command buffer started
+// before the last submission's work had finished (its signal waited for
+// that work, and the queue held what came after it). Without that, buffers
+// overlap on the GPU and, resources being untracked, race. A plain MTLEvent
+// keeps the same order at no wiring cost: the last command buffer of each
+// submission signals its serial, and each new command buffer waits for the
+// serial last published. A serial is published only after its command
+// buffer is committed, so no buffer ever waits on one queued behind it.
+static id<MTLEvent> order_event;
+static _Atomic u64 order_value;
+
+static void order_wait(id<MTLCommandBuffer> cb)
+{
+    u64 v = atomic_load(&order_value);
+    if (!shared_event_signal && order_event && cb && v) [cb encodeWaitForEvent:order_event value:v];
+}
+
+static u64 finished_serial(void)
+{
+    return atomic_load(&completed_serial);
+}
+
+static void note_finished(u64 serial)
+{
+    u64 seen = atomic_load(&completed_serial);
+    while (seen < serial && !atomic_compare_exchange_weak(&completed_serial, &seen, serial)) {}
+    pthread_mutex_lock(&completed_mu);
+    pthread_cond_broadcast(&completed_cv);
+    pthread_mutex_unlock(&completed_mu);
+}
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
 
@@ -478,11 +520,158 @@ static u64 gprof_chot_n;
 static struct gprof_rhot gprof_rhot_tab[64];
 static u64 gprof_rhot_n;
 
-static void gprof_note_cpipe(u64 handle, const uint8_t *dxil, u64 len, u64 tx, u64 ty, u64 tz)
+static u64 dxil_hash(const uint8_t *dxil, u64 len)
 {
     u64 h = 14695981039346656037ull;
     for (u64 i = 0; i < len && i < 4096; i++) { h ^= dxil[i]; h *= 1099511628211ull; }
-    h ^= len * 1099511628211ull;
+    return h ^ (len * 1099511628211ull);
+}
+
+// Diagnostic: `MACBOX_METAL_AUTO_BARRIER_FILE=<path>` limits the automatic
+// compute barrier on a pipeline switch (`MACBOX_METAL_SERIAL_COMPUTE=pipeline`)
+// to the pipelines the file selects, by the low bits of their program hash
+// (the 8-hex-digit hash the GPU profile prints). The file is read again while
+// the title runs whenever it changes, so the barriers a frame needs can be
+// narrowed without restarting. Lines: `all`, `none`, `<bits> <value>` (the
+// low `bits` bits equal `value`) or `=<hash>`; a pipeline is selected when any
+// line selects it.
+#define AB_SLOTS 16384
+#define AB_RULES 4096
+static const char *ab_path;
+static u64 ab_keys[AB_SLOTS], ab_hashes[AB_SLOTS];
+static os_unfair_lock ab_lock = OS_UNFAIR_LOCK_INIT;
+static struct { u64 mask, value; } ab_rules[AB_RULES];
+static int ab_nrules = -1; // -1: no file (every pipeline), else rule count
+static struct timespec ab_mtime;
+static u64 ab_known, ab_checks;
+
+static void ab_note(u64 handle, u64 hash)
+{
+    if (!ab_path) return;
+    os_unfair_lock_lock(&ab_lock);
+    for (u64 i = (handle >> 4) % AB_SLOTS, n = 0; n < AB_SLOTS; i = (i + 1) % AB_SLOTS, n++) {
+        if (ab_keys[i] == 0 || ab_keys[i] == handle) {
+            if (ab_keys[i] == 0) ab_known++;
+            ab_keys[i] = handle; ab_hashes[i] = hash;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&ab_lock);
+}
+
+static int ab_selects(u64 hash)
+{
+    for (int r = 0; r < ab_nrules; r++)
+        if ((hash & ab_rules[r].mask) == ab_rules[r].value) return 1;
+    return 0;
+}
+
+// Reads the file again when its time changed; called once per submission.
+static void ab_reload(void)
+{
+    if (!ab_path || (ab_checks++ & 15)) return;
+    struct stat st;
+    if (stat(ab_path, &st) != 0) return;
+    if (st.st_mtimespec.tv_sec == ab_mtime.tv_sec && st.st_mtimespec.tv_nsec == ab_mtime.tv_nsec && ab_nrules >= 0) return;
+    ab_mtime = st.st_mtimespec;
+    FILE *f = fopen(ab_path, "r");
+    if (!f) return;
+    int n = 0;
+    char line[128];
+    while (fgets(line, sizeof line, f) && n < AB_RULES) {
+        unsigned bits = 0; unsigned long long v = 0;
+        if (!strncmp(line, "all", 3)) { ab_rules[n].mask = 0; ab_rules[n].value = 0; n++; }
+        else if (!strncmp(line, "none", 4)) { }
+        else if (line[0] == '=' && sscanf(line + 1, "%llx", &v) == 1) { ab_rules[n].mask = 0xffffffffull; ab_rules[n].value = v & 0xffffffffull; n++; }
+        else if (sscanf(line, "%u %llx", &bits, &v) == 2 && bits <= 32) {
+            u64 m = bits ? ((1ull << bits) - 1) : 0;
+            ab_rules[n].mask = m; ab_rules[n].value = v & m; n++;
+        }
+    }
+    fclose(f);
+    os_unfair_lock_lock(&ab_lock);
+    ab_nrules = n;
+    u64 sel = 0;
+    for (u64 i = 0; i < AB_SLOTS; i++) if (ab_keys[i] && ab_selects(ab_hashes[i])) sel++;
+    os_unfair_lock_unlock(&ab_lock);
+    fprintf(stderr, "macbox_metal: auto-barrier selection: %d rules, %llu of %llu compute pipelines\n", n, sel, ab_known);
+}
+
+// Whether a switch to compute pipeline `handle` gets the automatic barrier.
+static int ab_wanted(u64 handle)
+{
+    if (ab_nrules < 0) return 1;
+    if (ab_nrules == 0) return 0;
+    int hit = 1; // pipelines made before the table knew them: keep the barrier
+    os_unfair_lock_lock(&ab_lock);
+    for (u64 i = (handle >> 4) % AB_SLOTS, n = 0; n < AB_SLOTS; i = (i + 1) % AB_SLOTS, n++) {
+        if (ab_keys[i] == handle) { hit = ab_selects(ab_hashes[i]); break; }
+        if (ab_keys[i] == 0) break;
+    }
+    os_unfair_lock_unlock(&ab_lock);
+    return hit;
+}
+
+
+// Diagnostic: `MACBOX_METAL_PAIR_HASH=<hash>` (8 hex digits, as above) logs
+// which compute pipelines run right before the selected pipeline: each new
+// pair once, and the counts of all pairs now and then. With
+// `MACBOX_METAL_DUMP_DIR=<dir>` the converted program of the selected
+// pipeline is also written to `<dir>/<hash>.dxil` when it is made.
+static u64 pl_target = ~0ull;
+static int pl_checked;
+#define PL_PAIRS 64
+static struct { u64 prev; u64 n, dirty; } pl_tab[PL_PAIRS];
+static int pl_n;
+static u64 pl_total;
+static u64 pl_kinds[16], pl_kpos;
+
+static u64 ab_hash_of(u64 handle)
+{
+    u64 h = 0;
+    os_unfair_lock_lock(&ab_lock);
+    for (u64 i = (handle >> 4) % AB_SLOTS, n = 0; n < AB_SLOTS; i = (i + 1) % AB_SLOTS, n++) {
+        if (ab_keys[i] == handle) { h = ab_hashes[i]; break; }
+        if (ab_keys[i] == 0) break;
+    }
+    os_unfair_lock_unlock(&ab_lock);
+    return h;
+}
+
+static void pl_init(void)
+{
+    pl_checked = 1;
+    const char *v = getenv("MACBOX_METAL_PAIR_HASH");
+    if (v && v[0]) pl_target = strtoull(v, NULL, 16) & 0xffffffffull;
+}
+
+// A dispatch of pipeline `next` follows pipeline `prev` (handles).
+static void pl_note(u64 prev, u64 next, int dirty)
+{
+    if (!pl_checked) pl_init();
+    if (pl_target == ~0ull || !prev || prev == next) return;
+    if ((ab_hash_of(next) & 0xffffffffull) != pl_target) return;
+    u64 ph = ab_hash_of(prev);
+    int i;
+    for (i = 0; i < pl_n; i++) if (pl_tab[i].prev == ph) break;
+    if (i == pl_n) {
+        if (pl_n >= PL_PAIRS) return;
+        pl_tab[pl_n].prev = ph; pl_tab[pl_n].n = 0; pl_tab[pl_n].dirty = 0; pl_n++;
+        fprintf(stderr, "macbox_metal: pair-log %08llx after new producer %08llx (dirty=%d)\n", (unsigned long long)pl_target, (unsigned long long)(ph & 0xffffffffull), dirty);
+        fprintf(stderr, "macbox_metal: pair-log last commands (oldest first, kind|flags<<16):");
+        for (u64 q = pl_kpos > 12 ? pl_kpos - 12 : 0; q < pl_kpos; q++) fprintf(stderr, " %llx", (unsigned long long)pl_kinds[q & 15]);
+        fprintf(stderr, "\n");
+    }
+    pl_tab[i].n++; pl_tab[i].dirty += dirty ? 1 : 0;
+    if (++pl_total % 4000 == 0) {
+        for (int k = 0; k < pl_n; k++)
+            fprintf(stderr, "macbox_metal: pair-log %08llx <- %08llx: %llu (dirty %llu)\n", (unsigned long long)pl_target, (unsigned long long)(pl_tab[k].prev & 0xffffffffull), (unsigned long long)pl_tab[k].n, (unsigned long long)pl_tab[k].dirty);
+    }
+}
+
+static void gprof_note_cpipe(u64 handle, const uint8_t *dxil, u64 len, u64 tx, u64 ty, u64 tz)
+{
+    u64 h = dxil_hash(dxil, len);
     os_unfair_lock_lock(&gprof_hot_lock);
     if (gprof_cmeta_n < 4096) {
         gprof_cmeta_tab[gprof_cmeta_n++] = (struct gprof_cmeta){
@@ -554,6 +743,8 @@ static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot)
     return nil;
 }
 
+static void heap_fill_report(void);
+
 static void stats_maybe_report_locked(void)
 {
     int st = stats_enabled();
@@ -604,6 +795,7 @@ static void stats_maybe_report_locked(void)
             atomic_load(&archive_hits), atomic_load(&archive_misses),
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
             atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures));
+    heap_fill_report();
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
         [device sampleTimestamps:&c1 gpuTimestamp:&g1];
@@ -790,6 +982,11 @@ static NTSTATUS init(void *p)
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
+            order_event = [device newEvent];
+            {
+                const char *sev = getenv("MACBOX_METAL_SHARED_EVENT");
+                shared_event_signal = sev && *sev && strcmp(sev, "0") != 0;
+            }
             fence = [device newFence];
             rfence = [device newFence];
             MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
@@ -798,6 +995,10 @@ static NTSTATUS init(void *p)
             NSError *e = nil;
             const char *pcbr = getenv("MACBOX_METAL_PER_CB_RESIDENCY");
             if (pcbr && pcbr[0] == '0' && pcbr[1] == '\0') per_cb_residency = 0;
+            {
+                const char *abf = getenv("MACBOX_METAL_AUTO_BARRIER_FILE");
+                if (abf && *abf) ab_path = strdup(abf);
+            }
             residency = [device newResidencySetWithDescriptor:rd error:&e];
             if (residency) {
                 [residency requestResidency];
@@ -1628,6 +1829,7 @@ static NTSTATUS present(void *p)
                                 float mv_sy = fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy;
 
                                 id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
+                                order_wait(cb_interp);
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 [fg_blit waitForFence:fence];
                                 if (rfence_armed) {
@@ -1774,6 +1976,7 @@ static NTSTATUS present(void *p)
             }
         }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        order_wait(commands);
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
             os_unfair_lock_lock(&residency_lock);
             if (residency_added) {
@@ -2534,6 +2737,18 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
+        if (ab_path) {
+            u64 dh = dxil_hash((const uint8_t *)(uintptr_t)a->dxil, a->len);
+            ab_note(a->handle, dh);
+            const char *dd = getenv("MACBOX_METAL_DUMP_DIR"), *dv = getenv("MACBOX_METAL_PAIR_HASH");
+            if (dd && ((dv && (dh & 0xffffffffull) == (strtoull(dv, NULL, 16) & 0xffffffffull)) || getenv("MACBOX_METAL_DUMP_ALL"))) {
+                char fn[512];
+                snprintf(fn, sizeof fn, "%s/%08llx.dxil", dd, (unsigned long long)(dh & 0xffffffffull));
+                FILE *df = fopen(fn, "wb");
+                if (df) { fwrite((const void *)(uintptr_t)a->dxil, 1, a->len, df); fclose(df); }
+                fprintf(stderr, "macbox_metal: dumped %s (%llu bytes, threads %llux%llux%llu)\n", fn, (unsigned long long)a->len, (unsigned long long)a->threads_x, (unsigned long long)a->threads_y, (unsigned long long)a->threads_z);
+            }
+        }
         if (stats_enabled() >= 2) {
             gprof_note_cpipe(a->handle, (const uint8_t *)(uintptr_t)a->dxil, a->len,
                              a->threads_x, a->threads_y, a->threads_z);
@@ -2896,7 +3111,8 @@ static const char *CLAMP_SOURCE =
     "    uint out_off, kind, stride, records, counted, widest, vertices, _pad;\n"
     "};\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
-    "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
+    "                        device uchar *dest_base [[buffer(2)]], device atomic_uint *stat [[buffer(3)]],\n"
+    "                        uint tg [[threadgroup_position_in_grid]],\n"
     "                        uint lane [[thread_index_in_threadgroup]]) {\n"
     "    ClampJob r = jobs[tg];\n"
     "    device const uchar *args = (device const uchar *)r.in_gpu;\n"
@@ -2909,8 +3125,15 @@ static const char *CLAMP_SOURCE =
     "        uint record = tile * 64 + lane;\n"
     "        device uint *d = dest + record * words;\n"
     "        uint cost = 0;\n"
-    "        if (record < walked) cost = clamped((device const uint *)(args + record * r.stride), d, r.kind, r.widest, r.vertices);\n"
+    "        uint sb = (r.kind <= 1 || r.kind >= 4) ? 0u : 4u;\n"
+    "        if (record < walked) { cost = clamped((device const uint *)(args + record * r.stride), d, r.kind, r.widest, r.vertices);\n"
+    "            atomic_fetch_add_explicit(stat + sb, 1u, memory_order_relaxed);\n"
+    "            if (cost == 0) atomic_fetch_add_explicit(stat + sb + 2, 1u, memory_order_relaxed);\n"
+    "            if (sb == 0) { device const uint *ra = (device const uint *)(args + record * r.stride);\n"
+    "                atomic_fetch_add_explicit(stat + 8, min(ra[1], 1u << 20), memory_order_relaxed);\n"
+    "                atomic_fetch_add_explicit(stat + 9, cost, memory_order_relaxed); } }\n"
     "        else if (record < r.records) {\n"
+    "            atomic_fetch_add_explicit(stat + sb + 1, 1u, memory_order_relaxed);\n"
     "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
     "        }\n"
     "        costs[lane] = cost;\n"
@@ -2926,6 +3149,7 @@ static const char *CLAMP_SOURCE =
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (costs[lane] == 0xffffffffu) {\n"
+    "            atomic_fetch_add_explicit(stat + sb + 3, 1u, memory_order_relaxed);\n"
     "            d[0] = 0;\n"
     "            if (r.kind >= 4) { d[5] = 0; d[6] = 0; d[7] = 0; }\n"
     "        }\n"
@@ -3397,7 +3621,18 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:nil error:&e];
+        // `MACBOX_METAL_CLAMP_BUDGET_LOG2=<n>` (default 27, at most 31): records past
+        // 2^n vertex instances or threads in one command buffer run empty.
+        NSString *src = [NSString stringWithUTF8String:CLAMP_SOURCE];
+        const char *bud = getenv("MACBOX_METAL_CLAMP_BUDGET_LOG2");
+        int bits = (bud && bud[0]) ? atoi(bud) : 27;
+        if (bits < 20) bits = 20;
+        if (bits > 31) bits = 31;
+        if (bits != 27) {
+            src = [src stringByReplacingOccurrencesOfString:@"1u << 27" withString:[NSString stringWithFormat:@"1u << %d", bits]];
+            fprintf(stderr, "macbox_metal: indirect clamp budget 2^%d per command buffer\n", bits);
+        }
+        id<MTLLibrary> l = [device newLibraryWithSource:src options:nil error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "macbox_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -3413,7 +3648,21 @@ struct clamp_job {
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
 
 // Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
-static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
+// `MACBOX_METAL_CLAMP_LOOKAHEAD=0`: the clamp of an indirect dispatch no longer batches
+// the clamps of later ones across ordinary dispatches (which can write the arguments of
+// those later ones, so they would be clamped before they are written).
+static int clamp_look_past_dispatch(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("MACBOX_METAL_CLAMP_LOOKAHEAD");
+        v = (e && e[0] == '0') ? 0 : 1;
+        if (!v) fprintf(stderr, "macbox_metal: clamp look-ahead stops at ordinary dispatches\n");
+    }
+    return v;
+}
+
+static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs, u64 prev_cpipe)
 {
     id<MTLComputePipelineState> p = clamp_batch_pipeline();
     if (!p || !scratch || !n_jobs) return;
@@ -3421,7 +3670,42 @@ static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuf
     [compute setBuffer:scratch offset:jobs_off atIndex:0];
     [compute setBuffer:scratch offset:0 atIndex:1];
     [compute setBuffer:scratch offset:0 atIndex:2];
+    // `MACBOX_METAL_CLAMP_STATS=1`: counts of the records the clamp walked, found past
+    // the count, found empty from the title, and emptied by the budget (draws, then dispatches).
+    static id<MTLBuffer> cstat;
+    static int cstat_on = -1;
+    static u64 cstat_calls;
+    if (cstat_on < 0) {
+        const char *v = getenv("MACBOX_METAL_CLAMP_STATS");
+        cstat_on = (v && v[0] && v[0] != '0') ? atoi(v) : 0;
+    }
+    if (!cstat) cstat = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    [compute setBuffer:cstat offset:0 atIndex:3];
     [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    if (cstat_on) {
+        // Which compute pipeline ran last before each clamp: the one whose records are walked.
+        static struct { u64 h, n; } prev[32];
+        u64 ph = prev_cpipe ? (ab_hash_of(prev_cpipe) & 0xffffffffull) : 0;
+        int k = 0;
+        while (k < 32 && prev[k].n && prev[k].h != ph) k++;
+        if (k < 32) { prev[k].h = ph; prev[k].n++; }
+        if (cstat_calls % 400 == 399) {
+            fprintf(stderr, "macbox_metal: clamp preceded by compute pipeline:");
+            for (int q = 0; q < 32 && prev[q].n; q++) fprintf(stderr, " %08llx x%llu", (unsigned long long)prev[q].h, (unsigned long long)prev[q].n);
+            fprintf(stderr, "\n");
+        }
+    }
+    if (cstat_on >= 2) {
+        // `MACBOX_METAL_CLAMP_STATS=2`: one line per clamp, to compare the numbers of records the
+        // title leaves non-empty from one frame to the next while the camera stands still.
+        volatile uint32_t *c = (volatile uint32_t *)cstat.contents;
+        fprintf(stderr, "macbox_metal: cs %llu %u %u %u %u %u %u\n", (unsigned long long)now_ns() / 1000, c[0] - c[2], c[4] - c[6], c[0], c[4], c[8], c[9]);
+    }
+    if (cstat_on && ++cstat_calls % 400 == 0) {
+        volatile uint32_t *c = (volatile uint32_t *)cstat.contents;
+        fprintf(stderr, "macbox_metal: clamp stats (since start, GPU still adding): draws walked=%u past_count=%u empty_from_title=%u budget_emptied=%u | dispatches walked=%u past_count=%u empty=%u budget=%u\n",
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+    }
 }
 
 // What the converter's emulated stages read at buffer 5 (object and mesh).
@@ -3515,6 +3799,8 @@ static NTSTATUS submit(void *p)
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
+        ab_reload();
+        order_wait(commands);
         NSMutableArray *cb_retain = nil;
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
@@ -3726,7 +4012,7 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
-        u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? event.signaledValue : 0;
+        u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? finished_serial() : 0;
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
             ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, 16, rect_scratch_bytes, done_serial, &rect_slot)
             : nil;
@@ -3799,6 +4085,7 @@ static NTSTATUS submit(void *p)
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            pl_kinds[pl_kpos++ & 15] = kind | ((header >> 32) & 0xffff) << 16;
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -3808,10 +4095,11 @@ static NTSTATUS submit(void *p)
                 if (o[0] == 2) {
                     COMPUTE
                     if (direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1]) {
+                        pl_note(cur_cpipe, o[8], compute_dirty);
                         if (direct_ind_c == 2 && compute_wrote_since_enc && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8]))) {
                             END_COMPUTE
                             COMPUTE
-                        } else if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
+                        } else if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8] && ab_wanted(o[8])) {
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                             st_bc_imp++;
                             compute_dirty = 0;
@@ -3853,7 +4141,7 @@ static NTSTATUS submit(void *p)
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
                                 sk++;
-                            } else if ((skind == K_DISPATCH && sl == 12)
+                            } else if ((skind == K_DISPATCH && sl == 12 && clamp_look_past_dispatch())
                                        || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
                                        || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
                                 // Cannot modify indirect argument buffers: safe to look past.
@@ -3892,7 +4180,7 @@ static NTSTATUS submit(void *p)
                                         clamped_at[sk] = out_off;
                                     }
                                     sk++;
-                                } else if ((skind == K_DISPATCH && sl == 12)
+                                } else if ((skind == K_DISPATCH && sl == 12 && clamp_look_past_dispatch())
                                            || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
                                            || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
                                     // Cannot modify indirect argument buffers: keep scanning.
@@ -3905,7 +4193,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                             }
-                            dispatch_clamp_batch(compute, scratch, jobs_off, ji);
+                            dispatch_clamp_batch(compute, scratch, jobs_off, ji, cur_cpipe);
                             GPROF_TAG(2);
                             st_icb++;
                             // End and restart the compute encoder so the indirect command
@@ -3918,8 +4206,9 @@ static NTSTATUS submit(void *p)
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
+                    pl_note(cur_cpipe, o[8], compute_dirty);
                     if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[8]) { END_COMPUTE COMPUTE }
-                    if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
+                    if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8] && ab_wanted(o[8])) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         st_bc_imp++;
                         compute_dirty = 0;
@@ -3992,7 +4281,8 @@ static NTSTATUS submit(void *p)
                 if (len != 12) { ok = 0; break; }
                 if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[0]) { END_COMPUTE }
                 COMPUTE
-                if (compute_dirty && (serial_compute == 2 || serial_compute == 3) && cur_cpipe && cur_cpipe != o[0]) {
+                pl_note(cur_cpipe, o[0], compute_dirty);
+                if (compute_dirty && (serial_compute == 2 || serial_compute == 3) && cur_cpipe && cur_cpipe != o[0] && ab_wanted(o[0])) {
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     st_bc_imp++;
                     compute_dirty = 0;
@@ -4130,7 +4420,7 @@ static NTSTATUS submit(void *p)
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                             compute_dirty = 0;
                         }
-                        dispatch_clamp_batch(compute, scratch, jobs_off, ji);
+                        dispatch_clamp_batch(compute, scratch, jobs_off, ji, cur_cpipe);
                         GPROF_TAG(2);
                         st_irb++;
                         RESET_COMPUTE_CACHE();
@@ -4881,6 +5171,7 @@ static NTSTATUS submit(void *p)
                             // internal resources, ANE handoff, and completion handler are isolated
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            order_wait(mfx_cb);
                             [mfx_temporal encodeToCommandBuffer:mfx_cb];
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
@@ -5027,6 +5318,7 @@ static NTSTATUS submit(void *p)
                             mfx_spatial.inputContentHeight = in_h;
                             mfx_spatial.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            order_wait(mfx_cb);
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
@@ -5154,6 +5446,7 @@ static NTSTATUS submit(void *p)
                             fg.depthReversed = depth_rev ? YES : NO;
                             fg.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            order_wait(mfx_cb);
                             [fg encodeToCommandBuffer:mfx_cb];
                             fg.colorTexture = nil;
                             fg.prevColorTexture = nil;
@@ -5507,7 +5800,8 @@ static NTSTATUS submit(void *p)
         u64 nsamp_cap = recs_heap ? gprof_nsamp : 0;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
-        [commands encodeSignalEvent:event value:serial];
+        if (shared_event_signal) [commands encodeSignalEvent:event value:serial];
+        else [commands encodeSignalEvent:order_event value:serial];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync, and transient view objects alive until the GPU finishes.
             (void)scratch;
@@ -5618,12 +5912,14 @@ static NTSTATUS submit(void *p)
                 free(recs_heap);
                 if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
             }
+            note_finished(serial);
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
         attach_residency(commands);
         [commands commit];
+        atomic_store(&order_value, serial);
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;
         a->ok = 1;
@@ -5638,8 +5934,24 @@ static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
     @autoreleasepool {
-        [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
-        a->done = event.signaledValue;
+        if (shared_event_signal) {
+            [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+            a->done = event.signaledValue;
+            return 0;
+        }
+        if (finished_serial() < a->serial) {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            u64 ns = (u64)until.tv_nsec + (a->timeout_ms % 1000) * 1000000ull;
+            until.tv_sec += (time_t)(a->timeout_ms / 1000 + ns / 1000000000ull);
+            until.tv_nsec = (long)(ns % 1000000000ull);
+            pthread_mutex_lock(&completed_mu);
+            while (finished_serial() < a->serial) {
+                if (pthread_cond_timedwait(&completed_cv, &completed_mu, &until) == ETIMEDOUT) break;
+            }
+            pthread_mutex_unlock(&completed_mu);
+        }
+        a->done = finished_serial();
     }
     return 0;
 }
@@ -5685,11 +5997,70 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
+// How full the pooled heaps are (`MACBOX_METAL_STATS`): bytes in use against
+// bytes held, and how many heaps are under a quarter or a half full.
+static void heap_fill_pool(const char *name, NSArray<id<MTLHeap>> *pool, char *out, size_t cap)
+{
+    u64 held = 0, used = 0, n = 0, q1 = 0, q2 = 0, empty = 0;
+    for (id<MTLHeap> h in pool) {
+        u64 sz = (u64)h.size, u = (u64)h.usedSize;
+        held += sz;
+        used += u;
+        n++;
+        if (u == 0) empty++;
+        else if (u * 4 < sz) q1++;
+        else if (u * 2 < sz) q2++;
+    }
+    snprintf(out, cap, "%s=%llu used %.2f of %.2fG (empty=%llu <1/4=%llu <1/2=%llu)", name, n, used / 1073741824.0,
+             held / 1073741824.0, empty, q1, q2);
+}
+
+static void heap_fill_report(void)
+{
+    char th[160] = "", rh[160] = "", bh[160] = "";
+    os_unfair_lock_lock(&tex_heap_lock);
+    if (tex_heaps) heap_fill_pool("th", tex_heaps, th, sizeof th);
+    if (rt_heaps) heap_fill_pool("rh", rt_heaps, rh, sizeof rh);
+    os_unfair_lock_unlock(&tex_heap_lock);
+    os_unfair_lock_lock(&buf_heap_lock);
+    if (buf_heaps) heap_fill_pool("bh", buf_heaps, bh, sizeof bh);
+    os_unfair_lock_unlock(&buf_heap_lock);
+    fprintf(stderr, "macbox_metal: heap fill %s %s %s\n", th, rh, bh);
+}
+
+// Streamed (non-target) textures of at least this many bytes get an
+// allocation of their own rather than a slot in a 32 MiB heap
+// (`MACBOX_METAL_TEX_OWN_KIB`, default 256; 0 keeps every one in heaps). A
+// heap stays wired while any texture in it lives, so with ~30,000 streamed
+// textures, evicting unused ones left the heaps they sat in held: 13.4 GiB
+// held for 11.8 GiB used, and 2.4 GiB of unused textures inside that, on a
+// 48 GiB Mac whose memory ran out at ~33 GiB wired. An allocation of its
+// own is freed with its texture. Making one costs less than a heap slot
+// (about 5 us against 17 us under Rosetta) and each adds or removes about
+// 3 us to the next residency commit.
+static u64 tex_own_min_bytes(void)
+{
+    static u64 v = ~0ull;
+    if (v == ~0ull) {
+        const char *e = getenv("MACBOX_METAL_TEX_OWN_KIB");
+        u64 kib = 256;
+        if (e && *e) {
+            char *end = NULL;
+            unsigned long long n = strtoull(e, &end, 10);
+            if (end && end != e && *end == 0) kib = n;
+        }
+        v = kib ? kib << 10 : 0;
+    }
+    return v;
+}
+
 static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 {
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
+    u64 own_min = tex_own_min_bytes();
+    if (!is_rt && own_min && (u64)sa.size >= own_min) return nil;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];

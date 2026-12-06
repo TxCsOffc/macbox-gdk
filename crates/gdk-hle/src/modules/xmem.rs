@@ -1738,15 +1738,32 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         .collect();
     let mut views: Vec<(usize, usize, Slice)> = Vec::with_capacity(hit.len());
     let mut metal_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut metal_remnants: Vec<(usize, usize, u64, usize, u64)> = Vec::new();
     for at in hit {
         if let Some((size, slice)) = physical.views.remove(&at) {
-            if slice.section.metal.is_some() {
+            if let Some(metal) = &slice.section.metal {
                 metal_ranges.push((at, size));
+                if in_direct_reservation(at, size) {
+                    let lo = at.max(base);
+                    let hi = (at + size).min(end);
+                    if at < lo {
+                        let left_len = lo - at;
+                        let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
+                        metal_remnants.push((at, left_len, handle, offset, gpu));
+                    }
+                    if hi < at + size {
+                        let right_len = at + size - hi;
+                        let right_index = slice.index + (hi - at) / PAGE;
+                        let (handle, offset, gpu) = metal.slice(right_index * PAGE);
+                        metal_remnants.push((hi, right_len, handle, offset, gpu));
+                    }
+                }
             }
             views.push((at, size, slice));
         }
     }
-    let batch_wait_serial = gdk_gpu::metal_memory_unmapping_physical_batch(&metal_ranges);
+    let batch_wait_serial =
+        gdk_gpu::metal_memory_unmapping_physical_batch_with_remnants(&metal_ranges, &metal_remnants);
     if let Some(serial) = batch_wait_serial {
         max_wait_serial = max_wait_serial.max(serial);
     }

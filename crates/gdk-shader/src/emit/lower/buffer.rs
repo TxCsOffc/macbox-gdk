@@ -597,7 +597,13 @@ impl Lower<'_> {
                     self.s.m.terminate(integer_block, Term::Br(join));
                     self.cur = float_block;
                     let mut args = vec![h, element, iu];
-                    args.extend(vals.iter().map(|&x| self.as_float(x)));
+                    // A view the host's table says is of a float format:
+                    // its floats are guarded (`Lower::nan_guard`). A view
+                    // whose kind is not known here may be an integer one.
+                    for &x in &vals {
+                        let f = self.as_float(x);
+                        args.push(self.nan_guard(f, super::super::nan_guard::BUFFERS));
+                    }
                     args.push(mask);
                     self.s.op(
                         float_block,
@@ -691,6 +697,10 @@ impl Lower<'_> {
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
+            if op == 140 {
+                let words: Vec<V> = args[3..3 + count as usize].to_vec();
+                self.tail_store(args[0], args[1], &words);
+            }
             self.mark_view_write(args[0], byte, bytes, None);
             self.end_guarded(at, &[]);
             return Ok(());

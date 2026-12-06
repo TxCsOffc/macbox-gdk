@@ -216,6 +216,8 @@ pub(crate) fn log(frames: f64) {
     let mut window = Window::default();
     with(|c| std::mem::swap(&mut c.window, &mut window));
     tracing::info!("{}", window.line(frames));
+    // What the quad mask made of those draws (`MACBOX_QUAD_MASK`).
+    crate::quad_mask::log(frames);
 }
 
 #[cfg(test)]

@@ -69,6 +69,11 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// The graphics state's sample count and sample mask, which the title's
+    /// quad sample mask is read against (`crate::quad_mask::class_of`); 1 and
+    /// all ones for compute.
+    pub(crate) samples: u32,
+    pub(crate) sample_mask: u32,
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -304,10 +309,13 @@ impl MetalPipeline {
             && let Some(bytes) = gdk_shader::emit::mesh_outputs(&ms.translated()?.host.dxil)
                 .map(|o| o.bytes().max(o.metal_bytes()))
             && bytes > super::link_mesh_over()
-            && let Some((ms, ps)) = super::translate_linked(ms, find("pixel").map(Arc::as_ref))
+            // (a quad mask variant's pixel stage of a pipeline without one has no
+            // program to link: it reads nothing the mesh program writes but the position)
+            && let Some((ms, ps)) =
+                super::translate_linked(ms, find("pixel").filter(|p| p.size != 0).map(Arc::as_ref))
         {
             stages = vec![(ms, Visibility::Mesh)];
-            stages.extend(ps.map(|ps| (ps, Visibility::Pixel)));
+            stages.extend(ps.or_else(|| find("pixel").cloned()).map(|ps| (ps, Visibility::Pixel)));
         }
         if mesh.is_some()
             && super::refuse_over_limit_mesh()
@@ -355,6 +363,8 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
+                    samples: 1,
+                    sample_mask: u32::MAX,
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -428,6 +438,8 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
+            samples: g.samples.Count.max(1),
+            sample_mask: g.sample_mask,
         }))
     }
 }

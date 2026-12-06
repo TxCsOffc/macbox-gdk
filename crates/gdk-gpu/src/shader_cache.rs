@@ -270,6 +270,13 @@ pub fn halves_whole_wave() -> bool {
     crate::mac_switches::whole_wave()
 }
 
+/// Whether wave64 programs that read across the 32-lane halves run as lane pairs where no
+/// other exact form takes them (`MACBOX_HALVES_LANE_PAIRS=1`,
+/// `gdk_shader::emit::Options::lane_pairs`).
+pub fn halves_lane_pairs() -> bool {
+    crate::mac_switches::lane_pairs()
+}
+
 /// Whether lane-dependent inputs stay out of the values one per console
 /// wave in halves (`gdk_shader::emit::Options::halves_uniform_strict`,
 /// `MACBOX_HALVES_UNIFORM_STRICT=1`; the rule is in `mac_switches`).
@@ -595,6 +602,36 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And lane pairs (`MACBOX_HALVES_LANE_PAIRS=1`); off, nothing.
+    let key = if options.lane_pairs {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves lane pairs");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the NaN guard's parts (`MACBOX_NAN_GUARD`); none, nothing.
+    let key = if options.nan_guard != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"nan guard");
+        h.update(&options.nan_guard.to_le_bytes());
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the quad mask variant of a pixel program (`Options::quad_mask`, the
+    // title's per-draw sample mask): its own translation, never the plain
+    // one's entry; off, nothing.
+    let key = if options.quad_mask {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"quad mask");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -684,6 +721,10 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
+        lane_pairs: crate::mac_switches::lane_pairs(),
+        nan_guard: crate::mac_switches::nan_guard(),
+        // Only the quad mask variants (`Shader::quad_variant`).
+        quad_mask: false,
     }
 }
 
@@ -1255,6 +1296,66 @@ mod tests {
 
     /// The whole-wave switch without its LDS part is another translation,
     /// so the cache keys on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_the_nan_guard() {
+        let on = gdk_shader::emit::Options { nan_guard: 7, ..Default::default() };
+        let off = translation_build(gdk_shader::emit::Options { nan_guard: 0, ..on });
+        assert_ne!(translation_build(on), off);
+        assert_ne!(translation_build(on), translation_build(gdk_shader::emit::Options { nan_guard: 1, ..on }));
+    }
+
+    /// A quad mask variant is another translation of the same container: its
+    /// cache entry is its own, and the plain one's key is the one without it.
+    #[test]
+    fn the_cache_keys_on_the_quad_mask_variant() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { quad_mask: true, ..off };
+        assert_ne!(translation_build(on), translation_build(off));
+        assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { quad_mask: false, ..on }));
+        // Over the other settings too.
+        let locked = gdk_shader::emit::Options { atomic_locks: true, ..off };
+        assert_ne!(
+            translation_build(gdk_shader::emit::Options { quad_mask: true, ..locked }),
+            translation_build(locked)
+        );
+        assert_ne!(
+            translation_build(gdk_shader::emit::Options { quad_mask: true, ..locked }),
+            translation_build(on)
+        );
+    }
+
+    /// The variant and the plain translation of one container are cached under
+    /// their own keys, and each comes back as it was made.
+    #[test]
+    fn the_variant_and_the_plain_translation_share_no_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let container = b"one container".as_slice();
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { quad_mask: true, ..off };
+        let (mut plain, mut variant) = (shader(), shader());
+        plain.dxil = vec![1];
+        variant.dxil = vec![2];
+        // The variant's host-set dword comes back as it went in.
+        variant.user_data =
+            vec![UserData { index: 0, slot: 0, root: RootType::Other(gdk_shader::emit::USER_QUAD_MASK), dword: 0 }];
+        let get = |options: gdk_shader::emit::Options, made: &HostShader| {
+            let made = made.clone();
+            cached(&cache, translation_build(options), container, move |_| Ok(made.clone()))
+        };
+        assert_eq!(get(off, &plain), (Ok(plain.clone()), false));
+        assert_eq!(get(on, &variant), (Ok(variant.clone()), false), "the variant is a miss of its own");
+        // Warm: each from its entry.
+        assert_eq!(get(off, &variant), (Ok(plain.clone()), true));
+        assert_eq!(get(on, &plain), (Ok(variant.clone()), true));
+    }
+
+    #[test]
+    fn the_cache_keys_on_lane_pairs() {
+        let on = gdk_shader::emit::Options { lane_pairs: true, ..Default::default() };
+        assert_ne!(translation_build(on), translation_build(gdk_shader::emit::Options { lane_pairs: false, ..on }));
+    }
+
     #[test]
     fn the_cache_keys_on_halves_whole_wave_no_lds() {
         let on = gdk_shader::emit::Options { halves_whole_wave: true, ..Default::default() };

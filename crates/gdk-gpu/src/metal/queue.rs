@@ -636,7 +636,11 @@ fn upload_viewed() {
     let full = {
         let mut s = state();
         if s.refreshed == frame {
-            false
+            // `MACBOX_UPLOAD_EVERY_SUBMIT=1`: every submission checks all viewed textures
+            // again, not just once a frame (a texture the title writes later in the frame
+            // is then uploaded before the work that reads it).
+            static EVERY: OnceLock<bool> = OnceLock::new();
+            *EVERY.get_or_init(|| std::env::var("MACBOX_UPLOAD_EVERY_SUBMIT").is_ok_and(|v| !v.is_empty() && v != "0"))
         } else {
             s.refreshed = frame;
             true

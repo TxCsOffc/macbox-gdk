@@ -169,7 +169,67 @@ fn kinds() -> &'static [Kind] {
 
 /// Whether some kind is copied back.
 pub(crate) fn on() -> bool {
-    !kinds().is_empty()
+    !kinds().is_empty() || MAPPED_ANY.load(Ordering::Relaxed)
+}
+
+/// Kinds taken while running (`MACBOX_MAP_BACK`): textures shaders write
+/// that the title then Maps to read on the CPU.
+static MAPPED: Mutex<Vec<Kind>> = Mutex::new(Vec::new());
+/// Whether [`MAPPED`] holds a kind (read on every bound texture, so the
+/// lock is taken only once one was added).
+static MAPPED_ANY: AtomicBool = AtomicBool::new(false);
+/// Largest texture taken by a Map, in texels: the readers seen are small
+/// (meters of a few texels, byte grids up to a megabyte); a larger one is
+/// said once and left alone, as a copy every list would cost too much.
+const MAPPED_MAX_TEXELS: u64 = 1024 * 1024;
+
+/// `MACBOX_MAP_BACK=1`: a texture the GPU may write (render target or
+/// unordered access) that the title Maps for reading has its kind copied
+/// back from then on, as if `MACBOX_TEXTURE_BACK` had named it. Off unless
+/// asked for.
+pub(crate) fn map_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MACBOX_MAP_BACK");
+        if on {
+            tracing::info!(
+                "MACBOX_MAP_BACK=1: textures the GPU writes that the title Maps for reading are copied back into title memory, by kind"
+            );
+        }
+        on
+    })
+}
+
+/// A Map for reading of a texture of `kind` the GPU may write: its kind is
+/// copied back from now on (`MACBOX_MAP_BACK=1`, size permitting). Says
+/// each kind once.
+#[cfg(windows)]
+pub(crate) fn mapped_for_read(kind: Kind, flags: u32) {
+    if copied_back(kind) {
+        return;
+    }
+    let (w, h, _) = kind;
+    let texels = w.saturating_mul(u64::from(h));
+    if texels > MAPPED_MAX_TEXELS {
+        if first_time(kind, 2) {
+            tracing::warn!(
+                kind = describe(&kind),
+                flags,
+                "the title Maps a GPU-written texture to read it, too large to copy back every list: left alone"
+            );
+        }
+        return;
+    }
+    let mut mapped = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    if !mapped.contains(&kind) {
+        mapped.push(kind);
+        MAPPED_ANY.store(true, Ordering::Relaxed);
+        tracing::info!(
+            kind = describe(&kind),
+            flags,
+            "the title Maps a GPU-written texture to read it: its kind is copied back from now on (MACBOX_MAP_BACK)"
+        );
+    }
 }
 
 /// Says what is copied back, once, when the host device is ready.
@@ -182,6 +242,8 @@ pub(crate) fn announce() {
 /// Whether textures of `kind` are copied back.
 fn copied_back(kind: Kind) -> bool {
     kinds().contains(&kind)
+        || (MAPPED_ANY.load(Ordering::Relaxed)
+            && MAPPED.lock().unwrap_or_else(|e| e.into_inner()).contains(&kind))
 }
 
 /// A pending landing's claim on title memory: whose texture it is (the

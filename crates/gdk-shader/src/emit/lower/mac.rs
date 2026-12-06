@@ -262,7 +262,19 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// Floats that leave the program for a target or a typed view with NaN
+    /// made 0 and an infinity ±65504, by bit of [`super::super::nan_guard`]
+    /// ([`Lower::nan_guard`], `emit::Options::nan_guard`; after longroad's
+    /// guard, from willy's build after Neptune-VE). Not what the console
+    /// does: a NaN or infinity the host makes where the console made none
+    /// otherwise stays in the history a title blends into every frame.
+    pub nan_guard: u32,
+    /// A pixel program is lowered as its quad mask variant (`emit::Options::quad_mask`):
+    /// it begins by killing the pixels its host-set quad mask dword leaves out,
+    /// and is never depth-tested before it runs.
+    pub quad_mask: bool,
 }
+
 
 thread_local! {
     /// Size queries on writable images in the translations this thread
@@ -377,6 +389,8 @@ impl Lower<'_> {
         } = self.x.native.io
             && self.x.mac.early_depth
             && self.s.pixel
+            // A pixel the quad mask kills must not write depth or stencil.
+            && !self.x.mac.quad_mask
             && early_depth(db_shader_control, input_addr, &self.s.outputs)
             // A discard that stands in for the clipper must come before
             // the depth write (`Lower::soft_clip`).

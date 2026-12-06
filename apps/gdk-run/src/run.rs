@@ -142,6 +142,20 @@ pub fn run(
     } else {
         println!("clzero loops   left as they are");
     }
+    // Entry hooks from a list the user keeps outside the repository
+    // (`MACBOX_TITLE_HOOKS=<file>`, `gdk_loader::hooks`): values written into
+    // an argument's memory before a function runs.
+    #[cfg(windows)]
+    if let Some(list) = std::env::var_os("MACBOX_TITLE_HOOKS").filter(|v| !v.is_empty() && v != "0") {
+        match gdk_loader::hooks::apply_file(
+            image.base(),
+            image.info().size_of_image as usize,
+            std::path::Path::new(&list),
+        ) {
+            Ok((n, refused)) => println!("title hooks    {n} installed ({refused} refused)"),
+            Err(e) => println!("title hooks    none: {e}"),
+        }
+    }
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`MACBOX_FAULT_TRACKING=1`) can run under Rosetta.
     if let (Some(which), Some(original)) = (patching, original) {
@@ -227,6 +241,7 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let with_dlls = BuilderWatch(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -362,6 +377,34 @@ fn poke(base: usize, size: usize) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
+}
+
+/// Binds the title's imports of its acceleration-structure builder's
+/// methods to the wrappers that answer its compacted-size queries, when
+/// they are on (`gdk_gpu::dxr`, `MACBOX_BVH_SIZE_ANSWER`).
+#[cfg(windows)]
+struct BuilderWatch<'a>(&'a dyn gdk_loader::ImportResolver);
+
+#[cfg(windows)]
+impl gdk_loader::ImportResolver for BuilderWatch<'_> {
+    fn resolve(&self, dll: &str, symbol: &gdk_pe::ImportSymbol) -> gdk_loader::Resolution {
+        use gdk_loader::{Provenance, Resolution};
+        let found = self.0.resolve(dll, symbol);
+        if let Resolution::Found {
+            address,
+            provenance: Provenance::Title,
+        } = found
+            && dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
+            && let gdk_pe::ImportSymbol::Name { name, .. } = symbol
+            && let Some(wrapper) = gdk_gpu::dxr::hook(name, address)
+        {
+            return Resolution::Found {
+                address: wrapper,
+                provenance: Provenance::Title,
+            };
+        }
+        found
+    }
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.

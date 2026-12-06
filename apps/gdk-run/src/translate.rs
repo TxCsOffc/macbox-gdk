@@ -57,6 +57,8 @@ struct Tally {
     /// emission got with them.
     emit_programs: usize,
     emitted: usize,
+    /// Compute programs translated as lane pairs.
+    paired: usize,
     validated: usize,
     pipelines: usize,
     /// The same for compute programs.
@@ -124,6 +126,7 @@ impl Tally {
         self.compressed += other.compressed;
         self.emit_programs += other.emit_programs;
         self.emitted += other.emitted;
+        self.paired += other.paired;
         self.validated += other.validated;
         self.pipelines += other.pipelines;
         self.cs_programs += other.cs_programs;
@@ -260,6 +263,9 @@ pub fn run(
     if whole_wave {
         println!("halves       walk whole-wave code and hand first lanes over under a narrowed EXEC, where exact (MACBOX_HALVES_WHOLE_WAVE=1)");
     }
+    if gdk_gpu::shader_cache::halves_lane_pairs() {
+        println!("halves       two console lanes a host thread where no other form is exact (MACBOX_HALVES_LANE_PAIRS=1)");
+    }
     if gdk_gpu::shader_cache::descriptor_as_data() {
         println!(
             "descriptors  dwords a program only reads as numbers come from their source (MACBOX_DESCRIPTOR_AS_DATA=1)"
@@ -376,8 +382,8 @@ pub fn run(
         t.emitted, t.emit_programs, t.validated, t.pipelines
     );
     println!(
-        "             {} emitted of {} compute programs; {} validated, {} pipelines",
-        t.cs_emitted, t.cs_programs, t.cs_validated, t.cs_pipelines
+        "             {} emitted of {} compute programs ({} as lane pairs); {} validated, {} pipelines",
+        t.cs_emitted, t.cs_programs, t.paired, t.cs_validated, t.cs_pipelines
     );
     println!(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
@@ -582,6 +588,10 @@ fn translate(
     let Some(bytes) = source.bytes() else {
         return t.fail("corrupt record".into(), example);
     };
+    // With `--list`, each line names the program as `shader translated`
+    // lines of a run do (the container's hash, 16 hex digits).
+    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    let example = || format!("{}{} {hash}", path.display(), source.label());
     t.containers += 1;
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
@@ -675,11 +685,12 @@ fn translate(
                         wide_loads: checks.wide,
                         lds_rounds: checks.lds_rounds,
                         halves_whole_wave: checks.whole_wave,
+                        lane_pairs: gdk_gpu::shader_cache::halves_lane_pairs(),
                         descriptor_as_data: gdk_gpu::shader_cache::descriptor_as_data(),
                         code_table_loads: gdk_gpu::shader_cache::code_table_loads(),
                         ..Default::default()
                     };
-                    let _ = (emit::uav_size_queries(), emit::code_table_loads());
+                    let _ = (emit::uav_size_queries(), emit::code_table_loads(), emit::lane_pairs_made());
                     let emitted = emit::emit_with(&container, &p, &program, &s, &i, &r, marks);
                     let sizes = emit::uav_size_queries();
                     if t.list && emit::code_table_loads() > 0 {
@@ -692,6 +703,12 @@ fn translate(
                     match emitted {
                         Ok(shader) => {
                             *counter(t, p.stage, 1) += 1;
+                            if emit::lane_pairs_made() > 0 {
+                                t.paired += 1;
+                                if t.list {
+                                    t.lines.push(format!("{}  as lane pairs", label()));
+                                }
+                            }
                             // The other source of sizes: descriptors the
                             // program reads only as numbers, which the host
                             // fills in (`HostShader::view_addresses`).

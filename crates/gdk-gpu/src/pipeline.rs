@@ -224,6 +224,123 @@ pub(crate) struct Translated {
 }
 
 #[cfg(windows)]
+impl Translated {
+    /// Whether the program may store anywhere but its outputs: through a
+    /// view or root view it writes, at title memory, or through the heap.
+    /// Conservative (a program that reads title memory counts: its page
+    /// bitmap is written), so that a draw whose first stage does not store
+    /// can be left out when no pixel of it exists (`crate::quad_mask`).
+    pub(crate) fn stores(&self) -> bool {
+        let h = &self.host;
+        !h.root_uavs.is_empty()
+            || h.memory_writes
+            || h.heap_writes
+            || h.view_marks
+            || self.used.iter().any(|u| u.kind == gdk_shader::ResourceType::Uav)
+    }
+}
+
+/// The quad mask variants of pixel shaders made so far, by the plain
+/// shader's full hash (`None`: it has none, said once).
+#[cfg(windows)]
+static QUAD_VARIANTS: Mutex<Option<QuadVariants>> = Mutex::new(None);
+
+#[cfg(windows)]
+type QuadVariants = HashMap<[u8; 32], Option<Arc<Shader>>>;
+
+#[cfg(windows)]
+impl Shader {
+    /// The quad mask variant of a pixel shader (`gdk_shader::emit::Options::quad_mask`):
+    /// the same container translated as a program that kills the pixels the
+    /// draw's quad sample mask leaves out, made on first use; it translates
+    /// where it is used (a pipeline worker). `None` for other stages, for a
+    /// container that is gone (its bytes are kept for this: `Shader::translated`),
+    /// and for a shader with options of its own.
+    pub(crate) fn quad_variant(&self) -> Option<Arc<Shader>> {
+        if self.stage != "pixel" || self.options.is_some() || self.size == 0 {
+            return None;
+        }
+        let mut variants = QUAD_VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
+        variants
+            .get_or_insert_with(HashMap::new)
+            .entry(self.full_hash)
+            .or_insert_with(|| {
+                let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+                self.reload_container(&mut container);
+                if container.is_empty() {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: the pixel program's container is gone, its draws with a quad sample \
+                         mask are drawn whole"
+                    );
+                    return None;
+                }
+                let options = gdk_shader::emit::Options { quad_mask: true, ..crate::shader_cache::runtime_options() };
+                let mut full = blake3::Hasher::new();
+                full.update(&self.full_hash);
+                full.update(b"quad mask");
+                Some(Arc::new(Shader {
+                    // (not the program's hash: nothing is found by it)
+                    hash: format!("{}-quad", self.hash),
+                    full_hash: *full.finalize().as_bytes(),
+                    container: Mutex::new(container.clone()),
+                    options: Some(options),
+                    ..Shader::with_hash(self.stage, &container, blake3::hash(&container))
+                }))
+            })
+            .clone()
+    }
+
+    /// The pixel stage of the quad mask variant of a pipeline that has none
+    /// (depth or stencil only), for its first stage `first`
+    /// (`gdk_shader::emit::quad_mask_ps`): it reads the position `first`
+    /// writes and stores nothing. Said once per stage if it cannot be made.
+    pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+        let host = match gdk_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+            Ok(host) => host,
+            Err(e) => {
+                tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+                return None;
+            }
+        };
+        let translated = OnceLock::new();
+        let _ = translated.set(Some(Translated { host, used: Vec::new() }));
+        Some(Arc::new(Shader {
+            hash: format!("{}-quad-ps", first.hash),
+            full_hash: *blake3::hash(format!("{}-quad-ps", first.hash).as_bytes()).as_bytes(),
+            // (size 0: it has no container, nothing to translate or link)
+            size: 0,
+            container: Mutex::new(Vec::new()),
+            translated,
+            ..Shader::with_hash("pixel", &[], blake3::hash(&[]))
+        }))
+    }
+}
+
+/// The shaders of a title pipeline's quad mask variant: its pixel program's
+/// variant in place of the program, or a pixel stage that kills where it has
+/// none. `None` for a pipeline without a vertex or mesh shader (compute) and
+/// when the variant cannot be made.
+#[cfg(windows)]
+fn quad_shaders(shaders: &[Arc<Shader>]) -> Option<Vec<Arc<Shader>>> {
+    let first = shaders.iter().find(|s| matches!(s.stage, "vertex" | "mesh"))?;
+    let mut out = Vec::with_capacity(shaders.len() + 1);
+    let mut has_pixel = false;
+    for s in shaders {
+        if s.stage == "pixel" {
+            has_pixel = true;
+            out.push(s.quad_variant()?);
+        } else {
+            out.push(s.clone());
+        }
+    }
+    if !has_pixel {
+        out.push(Shader::quad_mask_stage(first)?);
+    }
+    Some(out)
+}
+
+#[cfg(windows)]
 impl Shader {
     /// A shared compute shader can be dispatched in groups or in individual
     /// threads. Compile the second variant only when a command needs it.
@@ -278,7 +395,13 @@ impl Shader {
                             || (self.stage == "mesh"
                                 && gdk_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes().max(o.metal_bytes()) > link_mesh_over()))
-                    });
+                    })
+                        // mac: a pixel program's quad mask variant is translated from
+                        // its container when a draw under a mask first needs it.
+                        || (self.stage == "pixel"
+                            && self.options.is_none()
+                            && crate::metal::on()
+                            && crate::quad_mask::on());
                     let need_counted_source = self.stage == "compute"
                         && self.options.is_none() && self.counted.get().is_none()
                         && self.spilled.get().is_none()
@@ -582,7 +705,9 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = crate::shader_cache::runtime_options();
+    let mut options = crate::shader_cache::runtime_options();
+    // A pixel program's quad mask variant (`Shader::quad_variant`), linked.
+    options.quad_mask = ps.is_some_and(|p| p.options.is_some_and(|o| o.quad_mask));
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
@@ -673,6 +798,10 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// mac: its quad mask variant (`quad_metal_pipeline`), made on first use
+    /// by a draw under the title's quad sample mask; `None` inside: it has none.
+    #[cfg(windows)]
+    quad: OnceLock<Option<Arc<make::Pending>>>,
     /// Whether it is one of the title's acceleration-structure builder's
     /// ([`builder`]).
     #[cfg(windows)]
@@ -737,6 +866,41 @@ pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline>
         return None;
     }
     make::ready_metal(&pipeline(this).host)
+}
+
+/// The quad mask variant of a title pipeline's Metal pipeline
+/// (`MACBOX_GPU=metal`): its pixel program's variant, which kills the pixels
+/// a draw's quad sample mask leaves out, or a pixel stage that kills where it
+/// has none. Queued on first use and not waited for: `None` while it is being
+/// made, and for good if it cannot be made (said once); the draw is then
+/// drawn whole.
+#[cfg(windows)]
+pub(crate) fn quad_metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let variant = p.quad.get_or_init(|| {
+        let made = quad_shaders(&p.shaders).map(|shaders| {
+            Arc::new(p.host.with_shaders(shaders, skip_hashes()))
+        });
+        if made.is_none() {
+            tracing::warn!(
+                shaders = ?p.shaders,
+                "quad mask variant: none for this pipeline, its draws with a quad sample mask are drawn whole"
+            );
+        }
+        made
+    });
+    let variant = variant.as_ref()?;
+    let made = make::peek_metal(variant);
+    if made.is_none() && make::refused_first(variant) {
+        tracing::warn!(
+            shaders = ?p.shaders,
+            "quad mask variant: cannot be made, the pipeline's draws with a quad sample mask are drawn whole"
+        );
+    }
+    made
 }
 
 /// The variant whose entry mask excludes lanes past the requested thread grid.
@@ -1017,6 +1181,8 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
+        quad: OnceLock::new(),
+        #[cfg(windows)]
         builder,
         #[cfg(windows)]
         threads,
@@ -1217,7 +1383,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(windows)]
-mod builder;
+pub(crate) mod builder;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(any(windows, test))]
@@ -1650,3 +1816,5 @@ mod tests {
 mod depth_bounds_test;
 #[cfg(all(test, windows))]
 mod thread_dispatch_tests;
+#[cfg(all(test, windows))]
+mod quad_variant_tests;

@@ -135,6 +135,39 @@ impl Lower<'_> {
         );
     }
 
+    /// After a raw store of `words` through `handle` at `offset`, where
+    /// the handle is a write of title memory that may reach the next page
+    /// ([`Lower::page_tail`]): each dword that lies on that page is stored
+    /// again through that page's copy, in the lanes whose access crosses.
+    /// Through the first copy those dwords land past its end (dropped)
+    /// where another copy follows, or on the same memory where one copy
+    /// holds both pages (the same value twice). The first dword never
+    /// crosses: accesses are dword-aligned and pages are 64 KiB. May end in
+    /// a new block.
+    pub(super) fn tail_store(&mut self, handle: V, offset: V, words: &[V]) {
+        let Some(&tail) = self.pages.tails.get(&handle) else { return };
+        let c = self.cur;
+        let moved = if offset == tail.given {
+            self.s.m.i32(0)
+        } else {
+            self.s.m.bin(c, Bin::Sub, offset, tail.given)
+        };
+        let (iu, void) = (self.s.m.undef(self.s.t.i32), self.s.t.void);
+        for (k, &word) in words.iter().enumerate().skip(1) {
+            let c = self.cur;
+            let step = self.s.m.i32(4 * k as u32);
+            let from = self.s.m.bin(c, Bin::Add, moved, step);
+            let past = self.s.m.cmp(c, pred::SGE, from, tail.before);
+            let past = self.s.m.bin(c, Bin::And, tail.crosses, past);
+            let at = self.s.m.bin(c, Bin::Add, tail.at, from);
+            let guard = self.begin_guarded(Some(past));
+            let (one, four) = (self.s.m.i8(1), self.s.m.i32(4));
+            let args = [tail.handle, at, iu, word, iu, iu, iu, one, four];
+            self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            self.end_guarded(guard, &[]);
+        }
+    }
+
     /// A raw load through the handle of a read of title memory that may
     /// reach the next page ([`Lower::page_tail`]): each of its dwords is
     /// also read through that page's copy, a load each (the access's

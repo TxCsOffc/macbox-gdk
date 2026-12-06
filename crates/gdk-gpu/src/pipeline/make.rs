@@ -26,7 +26,7 @@ use super::screen;
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queued: AtomicBool,
     /// Whether it went into the queue of pipelines a draw waits for, and
     /// whether a worker took it (it may be in both queues).
@@ -49,6 +49,8 @@ pub(crate) struct Pending {
     /// before any wait), so quiet-queue first-use waits do not repeat across
     /// frames for multi-second outlier shaders.
     first_wait_frame: AtomicU64,
+    /// Whether its refusal has been said (a quad mask variant's: said once).
+    told: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -61,6 +63,20 @@ impl Pending {
     pub(crate) fn new(
         shaders: Vec<Arc<Shader>>,
         graphics: Option<Box<GraphicsState>>,
+        skip_hashes: &[String],
+    ) -> Pending {
+        Self::sharing(shaders, graphics.map(Arc::from), skip_hashes)
+    }
+
+    /// A pipeline of `shaders` in the graphics state this one has: its quad
+    /// mask variant (`super::quad_metal_pipeline`).
+    pub(crate) fn with_shaders(&self, shaders: Vec<Arc<Shader>>, skip_hashes: &[String]) -> Pending {
+        Self::sharing(shaders, self.graphics.clone(), skip_hashes)
+    }
+
+    fn sharing(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
         skip_hashes: &[String],
     ) -> Pending {
         let key = key(&shaders, graphics.as_deref());
@@ -88,6 +104,7 @@ impl Pending {
             skipped_shader,
             used: AtomicBool::new(false),
             first_wait_frame: AtomicU64::new(u64::MAX),
+            told: AtomicBool::new(false),
         }
     }
 
@@ -324,6 +341,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
     let _ = ready(p);
     p.metal.get()?.as_ref()
+}
+
+/// The Metal pipeline (`MACBOX_GPU=metal`) if it is made: started on first
+/// use, never waited for (`None` while it is being made, and if it is
+/// refused). For the quad mask variants, which a draw can do without.
+pub(crate) fn peek_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
+    if p.made.get().is_none() {
+        start(p, true);
+        return None;
+    }
+    p.metal.get()?.as_ref()
+}
+
+/// Whether `p` was refused (or does not translate) and this is the first to
+/// ask: the caller says so, once.
+pub(crate) fn refused_first(p: &Pending) -> bool {
+    state(p) == Some(false) && !p.told.swap(true, Ordering::Relaxed)
 }
 
 /// Starts making `p` now, without waiting for it.

@@ -296,6 +296,72 @@ pub(crate) fn whole_wave() -> bool {
     })
 }
 
+/// `MACBOX_HALVES_LANE_PAIRS=1` (`gdk_shader::emit::Options::lane_pairs`): a console
+/// wave64 compute program the other exact forms leave reading across the 32-lane halves
+/// runs with two console lanes per host thread, a host wave holding the whole console
+/// wave, where its code allows (no LDS, no wave operation under a per-lane branch). With
+/// `MACBOX_HALVES_WHOLE_WAVE=1`, `MACBOX_HALVES_EXCHANGE=1` and `MACBOX_HALVES_WALK=1`.
+pub(crate) fn lane_pairs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_HALVES_LANE_PAIRS").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "MACBOX_HALVES_LANE_PAIRS=1: wave64 programs that read across 32-lane halves run as lane pairs, two console lanes per host thread, where that is exact"
+            );
+        }
+        on
+    })
+}
+
+/// What the NaN guard guards (`gdk_shader::emit::Options::nan_guard`), from
+/// `MACBOX_NAN_GUARD`: unset, empty or `0` nothing (the console's way), `1`
+/// every part, or a comma-separated list of parts: `exports` (colour
+/// exports), `images` (typed image stores), `buffers` (float stores through
+/// typed buffer views of a float format). Floats leaving a program there have NaN made 0
+/// and an infinity ±65504, so one bad value does not stay in a history the
+/// title blends into each frame (after longroad's guard).
+/// Whether bottom-of-pipe writes of a value (`write32`/`write64`) into
+/// memory the GPU sees are stored by the GPU in stream order
+/// (`MACBOX_GPU_VALUE_WRITES`, on unless `0`); off, the CPU stores them once
+/// the submission is done.
+pub(crate) fn gpu_value_writes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::default_on("MACBOX_GPU_VALUE_WRITES");
+        tracing::info!(on, "MACBOX_GPU_VALUE_WRITES: bottom-of-pipe value writes are stored by the GPU in stream order");
+        on
+    })
+}
+
+pub(crate) fn nan_guard() -> u32 {
+    static PARTS: OnceLock<u32> = OnceLock::new();
+    *PARTS.get_or_init(|| {
+        let parts = nan_guard_parts(std::env::var("MACBOX_NAN_GUARD").ok().as_deref());
+        if parts != 0 {
+            tracing::info!(parts, "MACBOX_NAN_GUARD: NaN made 0 and infinities ±65504 where floats leave a program (bits: 1 colour exports, 2 typed image stores, 4 typed buffer stores)");
+        }
+        parts
+    })
+}
+
+fn nan_guard_parts(value: Option<&str>) -> u32 {
+    use gdk_shader::emit::nan_guard::{BUFFERS, EXPORTS, IMAGES};
+    match value.map(str::trim) {
+        None | Some("" | "0") => 0,
+        Some("1") => EXPORTS | IMAGES | BUFFERS,
+        Some(list) => list
+            .split(',')
+            .map(|part| match part.trim() {
+                "exports" => EXPORTS,
+                "images" => IMAGES,
+                "buffers" => BUFFERS,
+                _ => 0,
+            })
+            .fold(0, |all, part| all | part),
+    }
+}
+
 /// Whether the program `container` keeps the LDS part of
 /// `MACBOX_HALVES_WHOLE_WAVE=1`: unset or empty applies to every program,
 /// `0` applies to none, and a comma-separated list of 16-digit shader hashes
@@ -643,18 +709,17 @@ pub(crate) fn code_table_loads() -> bool {
     })
 }
 
-/// Whether a read of title memory that crosses onto the next 64 KiB page
-/// reads that page's copy (`gdk_shader::emit::Options::cross_page_reads`):
-/// `MACBOX_CROSS_PAGE_READS=1`, macOS port (, open
-/// when taken). Off by default: the dwords past the first page then read
-/// through its copy, 0 where another copy follows, as before.
+/// Whether a read or write of title memory that crosses onto the next
+/// 64 KiB page reaches that page's copy for its dwords there
+/// (`gdk_shader::emit::Options::cross_page_reads`; macOS port, and
+/// the stores as larp #320): on unless `MACBOX_CROSS_PAGE_READS=0`. Off,
+/// the dwords past the first page go through its copy: read 0 and stores
+/// lost where another copy follows.
 pub(crate) fn cross_page_reads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("MACBOX_CROSS_PAGE_READS").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("MACBOX_CROSS_PAGE_READS=1: a title-memory read that crosses onto the next page reads that page's copy");
-        }
+        let on = crate::switch::default_on("MACBOX_CROSS_PAGE_READS");
+        tracing::info!(on, "MACBOX_CROSS_PAGE_READS: title-memory reads and writes that cross onto the next page reach that page's copy");
         on
     })
 }
@@ -769,6 +834,22 @@ mod shader_clean_tests {
         assert_eq!(shader_clean_passes_with_default(None, None, true), all);
         assert_eq!(shader_clean_passes_with_default(None, Some("6"), true), 6);
         assert_eq!(shader_clean_passes_with_default(Some("0"), None, true), 0);
+    }
+}
+
+#[cfg(test)]
+mod nan_guard_tests {
+    use super::nan_guard_parts;
+    use gdk_shader::emit::nan_guard::{BUFFERS, EXPORTS, IMAGES};
+
+    #[test]
+    fn the_nan_guard_parts_are_read_by_name() {
+        assert_eq!(nan_guard_parts(None), 0);
+        assert_eq!(nan_guard_parts(Some("0")), 0);
+        assert_eq!(nan_guard_parts(Some("1")), EXPORTS | IMAGES | BUFFERS);
+        assert_eq!(nan_guard_parts(Some("exports")), EXPORTS);
+        assert_eq!(nan_guard_parts(Some("images, buffers")), IMAGES | BUFFERS);
+        assert_eq!(nan_guard_parts(Some("2")), 0, "a number is no part");
     }
 }
 

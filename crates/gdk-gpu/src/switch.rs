@@ -15,9 +15,20 @@ pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())
 }
 
+/// Whether a switch that is on unless turned off is: unset is on, `0` is
+/// off, any other value is on (`MACBOX_QUAD_MASK=0` is its kill switch).
+pub(crate) fn default_on(name: &str) -> bool {
+    value_is_default_on(std::env::var_os(name).as_deref())
+}
+
+/// [`default_on`]'s rule.
+pub(crate) fn value_is_default_on(value: Option<&OsStr>) -> bool {
+    value.is_none_or(|v| value_is_on(Some(v)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::value_is_on;
+    use super::{value_is_default_on, value_is_on};
     use std::ffi::OsStr;
 
     #[test]
@@ -40,6 +51,15 @@ mod tests {
         // Documented as `=1`; anything else that was on before stays on: only `0` is new.
         for value in ["", "true", "yes", "2", "00", " 0", "0 "] {
             assert!(value_is_on(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_default_on_switch_is_off_only_at_zero() {
+        assert!(value_is_default_on(None));
+        assert!(!value_is_default_on(Some(OsStr::new("0"))));
+        for value in ["1", "", "yes", "00"] {
+            assert!(value_is_default_on(Some(OsStr::new(value))), "{value:?}");
         }
     }
 }

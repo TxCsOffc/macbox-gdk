@@ -224,6 +224,19 @@
 //!   the host frees all of them after a submission it ended. A lane that
 //!   gives up adds one to the dword at [`ATOMIC_LOCKS_GAVE_UP_AT`], which
 //!   the host reads, clears and logs after every submission.
+//! * **Quad sample mask** ([`Options::quad_mask`], [`quad_mask_ps`]; after
+//!   larp, GPL-3.0): the title's per-draw sample mask over the 2 x 2 pixels
+//!   of a quad has no host state to carry it, so a draw under a mask that
+//!   leaves pixels out runs a variant of its pixel program. The variant
+//!   begins by reading `SV_Position` (a row of its own after the program's
+//!   inputs if the program has none), taking bit `(x & 1) | (y & 1) << 1`
+//!   of the user-data dword [`USER_QUAD_MASK`] the host sets for the draw,
+//!   and discarding the pixel when it is clear: a killed pixel goes on as
+//!   a helper of its quad and writes no target, depth, stencil or image. The
+//!   variant is not depth-tested before it runs (a killed pixel must not
+//!   write depth or stencil). A pipeline without a pixel program gets
+//!   [`quad_mask_ps`], which reads the position its first stage writes
+//!   and only kills.
 //! * **Read marks** (with [`Options::view_marks`]; added):
 //!   every image instruction that reads a texture shader view the program
 //!   takes from the resource heap itself (not through a table, whose slots
@@ -293,6 +306,10 @@ mod quad_swap_tests;
 #[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
+mod lane_pairs_tests;
+#[cfg(test)]
+mod nan_guard_tests;
+#[cfg(test)]
 mod halves_order_tests;
 #[cfg(test)]
 mod thread_counts_tests;
@@ -313,6 +330,8 @@ mod clean_tests;
 #[cfg(test)]
 mod mac_tests;
 #[cfg(test)]
+mod quad_mask_tests;
+#[cfg(test)]
 mod mark_tests;
 #[cfg(test)]
 mod mask_flag_tests;
@@ -321,9 +340,11 @@ mod mask_join_tests;
 #[cfg(test)]
 mod scalar_pack_tests;
 mod deltas;
+mod quad_mask;
 mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
+pub use quad_mask::quad_mask_ps;
 pub use rect::{rectangle_gs, right_angle};
 #[cfg(all(test, windows))]
 mod memory_tests;
@@ -718,6 +739,12 @@ pub const USER_DISPATCH_THREADS: u32 = 0x106;
 /// only by translations made with [`Options::frame_seconds_at`], in place
 /// of the title's dword there.
 pub const USER_FRAME_SECONDS: u32 = 0x107;
+/// `RootType::Other` code of a user-data dword the host fills with the
+/// pixels of a 2 x 2 quad a draw enables (the title's quad sample mask):
+/// bit `(x & 1) | (y & 1) << 1` is set for the pixel at window position
+/// (x, y) that the draw writes. Read only by translations made with
+/// [`Options::quad_mask`] ([`quad_mask_ps`] too).
+pub const USER_QUAD_MASK: u32 = 0x109;
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1023,6 +1050,37 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// With [`Options::host_wave32`] and the whole-wave forms: a console wave64 compute
+    /// program that reads across the 32-lane halves and that no other exact form takes runs
+    /// as lane pairs, each host thread carrying console lanes `n` and `n + 32`
+    /// (`lockstep::lane_pairs`; after larp, GPL-3.0), before half-local reads would answer
+    /// for it. Exact; the shader cache keys on it.
+    pub lane_pairs: bool,
+    /// Floats that leave a program for a colour target or a typed image or
+    /// buffer view with NaN made 0 and an infinity ±65504, by bit of
+    /// [`nan_guard`] (0: none, the console's way). After longroad's
+    /// guard (willy's build, after Neptune-VE). The shader cache keys on it.
+    pub nan_guard: u32,
+    /// A pixel program as its quad mask variant (the title's per-draw quad
+    /// sample mask, module notes, "Quad sample mask"): it begins by killing
+    /// every pixel whose bit of the host-set [`USER_QUAD_MASK`] dword is
+    /// clear, reading `SV_Position` (declared if the program does not) for
+    /// which pixel of its 2 x 2 quad it is, and is not depth-tested before it
+    /// runs. Programs of other stages translate as without it. The shader
+    /// cache keys on it, so a variant never mixes with the plain translation.
+    pub quad_mask: bool,
+}
+
+/// What [`Options::nan_guard`] guards, by bit.
+pub mod nan_guard {
+    /// Float colour exports of a pixel program: every NaN.
+    pub const EXPORTS: u32 = 1;
+    /// Typed image stores: the default quiet NaN and infinities only, as
+    /// such a store may move an integer's bits.
+    pub const IMAGES: u32 = 2;
+    /// Float stores through typed buffer views the host's view table says
+    /// are not of an integer format: as [`IMAGES`].
+    pub const BUFFERS: u32 = 4;
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1395,6 +1453,12 @@ pub fn code_table_loads() -> u32 {
     lower::take_code_table_loads()
 }
 
+/// Programs this thread translated as lane pairs (`Options::lane_pairs`) since the last
+/// call.
+pub fn lane_pairs_made() -> u32 {
+    lockstep::take_paired()
+}
+
 /// Wave64 compute programs of more than 32 threads that load a UAV (or run
 /// an atomic on one) after a UAV store with no group barrier between, which
 /// the console's lockstep orders and 32-lane host waves do not
@@ -1441,6 +1505,11 @@ fn emit_pruned(
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
+        // Lane pairs first where the per-lane form would change what a branch the console
+        // wave takes as a whole computes (`lockstep::wave_decided_pairs`).
+        if let Some(exact) = lockstep::wave_decided_pairs(input, options) {
+            return Ok(exact);
+        }
         if let Some(exact) = walk::exact(input, options) {
             return Ok(exact);
         }
@@ -1596,6 +1665,8 @@ fn emit_form_with(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            nan_guard: options.nan_guard,
+            quad_mask: options.quad_mask,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

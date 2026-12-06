@@ -669,7 +669,7 @@ fn evict_cold_spans(frame: u64) {
                 continue;
             }
             if let Some(w) = spans.remove(&key) {
-                views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id, true));
                 if let Some(id) = w.id {
                     ids.push(id);
                 }
@@ -1170,7 +1170,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         {
             return;
         }
-        let removed = remove_in(&mut map, at, len);
+        let removed = remove_in(&mut map, at, len, false);
         if !removed.is_empty() {
             drop(map);
             drop(_building);
@@ -1270,7 +1270,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
         }
         // Remove any overlapping wraps before waiting for the GPU so no new
         // submission or heap mirror can pick them up while we drain.
-        let removed = remove_in(&mut map, at, len);
+        let removed = remove_in(&mut map, at, len, false);
         if !removed.is_empty() {
             drop(map);
             drop(_building);
@@ -1730,13 +1730,25 @@ struct Removed {
     /// physical pages or page-table id.
     needs_wait: bool,
     wraps: Vec<Wrap>,
-    ids: Vec<u32>,
+    /// Page-table pair ids kept live until in-flight GPU work finishes, then
+    /// cleared (`pages::unmap_pair`) and returned (`pages::free_ids`).
+    unmap_pair_ids: Vec<u32>,
+    /// Wrap instance ids whose descriptor-heap slots and typed views are
+    /// cleared synchronously once `wait_for_gpu()` finishes (`finish_removed`).
+    sync_wrap_gone: Vec<u64>,
+    /// Remnant ranges inserted atomically during a partial physical unmap,
+    /// notified to `descriptor::metal::wraps_arrived` once locks are released.
+    remnants_inserted: Vec<(u64, u64)>,
     views: Vec<Handle>,
 }
 
 impl Removed {
     fn is_empty(&self) -> bool {
-        !self.any_unmapped && self.wraps.is_empty() && self.ids.is_empty() && self.views.is_empty()
+        !self.any_unmapped
+            && self.wraps.is_empty()
+            && self.unmap_pair_ids.is_empty()
+            && self.sync_wrap_gone.is_empty()
+            && self.views.is_empty()
     }
 }
 
@@ -1748,8 +1760,13 @@ fn finish_removed(removed: Removed) {
     if removed.needs_wait {
         wait_for_gpu();
     }
-    super::pages::free_ids(&removed.ids);
-    for v in removed.views {
+    let mut views = removed.views;
+    for wid in removed.sync_wrap_gone {
+        views.extend(crate::descriptor::metal::wrap_gone(wid, false));
+    }
+    let live: Vec<u32> = removed.unmap_pair_ids.into_iter().filter(|&id| super::pages::unmap_pair(id)).collect();
+    super::pages::free_ids(&live);
+    for v in views {
         bury_view(v);
     }
     for w in &removed.wraps {
@@ -1765,7 +1782,7 @@ pub(crate) fn unwrap(at: usize, len: usize) {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
-        remove_in(&mut map, at, len)
+        remove_in(&mut map, at, len, false)
     };
     if !removed.is_empty() {
         // The title gives the pages to other data once its unmapping returns:
@@ -1800,6 +1817,9 @@ fn coalesce_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 }
 
 fn finish_deferred_removed(removed: Removed) -> Option<u64> {
+    for (r_at, r_len) in &removed.remnants_inserted {
+        crate::descriptor::metal::wraps_arrived(*r_at, *r_len);
+    }
     if removed.is_empty() {
         return None;
     }
@@ -1807,16 +1827,21 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
         // Lock-free FIFO token: never stalls the streaming thread on `flush_submits`.
         let token = super::queue::pending_token();
         if super::queue::token_finished(token) {
-            super::pages::free_ids(&removed.ids);
+            let live: Vec<u32> = removed.unmap_pair_ids.into_iter().filter(|&id| super::pages::unmap_pair(id)).collect();
+            super::pages::free_ids(&live);
             None
         } else {
-            if !removed.ids.is_empty() {
-                DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, removed.ids));
+            if !removed.unmap_pair_ids.is_empty() {
+                DEFERRED_UNMAP_PAIRS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back((token, removed.unmap_pair_ids));
             }
             Some(token)
         }
     } else {
-        super::pages::free_ids(&removed.ids);
+        let live: Vec<u32> = removed.unmap_pair_ids.into_iter().filter(|&id| super::pages::unmap_pair(id)).collect();
+        super::pages::free_ids(&live);
         None
     };
     for v in removed.views {
@@ -1830,7 +1855,7 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
 
 /// Unmaps a physical-section-backed view without draining the GPU pipeline:
 /// its backing `MetalPhysicalHeap` buffer stays live and resident until freed,
-/// page-table ids are deferred until in-flight work finishes, and the caller
+/// page-table pair slots stay live until in-flight work finishes, and the caller
 /// records the returned serial so any later reuse of the same physical page
 /// waits only if that serial is still running.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
@@ -1839,7 +1864,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
-        remove_in(&mut map, at, len)
+        remove_in(&mut map, at, len, true)
     };
     finish_deferred_removed(removed)
 }
@@ -1848,10 +1873,21 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
 /// physical-page views: acquires `BUILDING.write`, `WRAPS.write`, and
 /// `SPANS.write` once across all coalesced intervals instead of once per page.
 pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
+    unwrap_deferred_batch_with_remnants(ranges, &[])
+}
+
+/// Like [`unwrap_deferred_batch`], also re-inserting untouched remnant slices
+/// `(at, len, handle, base_offset, gpu)` atomically under the same lock before
+/// detaching page-table ownership so live pages never briefly transition through
+/// null while the GPU is rendering.
+pub(crate) fn unwrap_deferred_batch_with_remnants(
+    ranges: &[(usize, usize)],
+    remnants: &[(usize, usize, Handle, usize, u64)],
+) -> Option<u64> {
     if ranges.is_empty() {
         return None;
     }
-    if ranges.len() == 1 {
+    if ranges.len() == 1 && remnants.is_empty() {
         let (at, len) = ranges[0];
         return unwrap_deferred(at, len);
     }
@@ -1863,17 +1899,22 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        remove_intervals_in(&mut map, &intervals)
+        remove_intervals_in(&mut map, &intervals, remnants, true)
     };
     finish_deferred_removed(removed)
 }
 
-fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed {
+fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize, defer: bool) -> Removed {
     let end = at.saturating_add(len.max(1));
-    remove_intervals_in(map, &[(at, end)])
+    remove_intervals_in(map, &[(at, end)], &[], defer)
 }
 
-fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usize)]) -> Removed {
+fn remove_intervals_in(
+    map: &mut BTreeMap<usize, Wrap>,
+    intervals: &[(usize, usize)],
+    remnants: &[(usize, usize, Handle, usize, u64)],
+    defer: bool,
+) -> Removed {
     let mut removed = Removed::default();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     // Spans over any of the intervals go first (with their typed views).
@@ -1892,12 +1933,14 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
                 removed.any_unmapped = true;
                 removed.needs_wait = true;
                 removed_wrap_ids.push(w.wrap_id);
-                if let Some(id) = w.id
-                    && super::pages::unmap_pair(id)
-                {
-                    removed.ids.push(id);
+                if let Some(id) = w.id {
+                    removed.unmap_pair_ids.push(id);
                 }
-                removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                if defer {
+                    removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id, true));
+                } else {
+                    removed.sync_wrap_gone.push(w.wrap_id);
+                }
                 if w.owned {
                     removed.wraps.push(w);
                 }
@@ -1916,32 +1959,73 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
     }
     overlapping.sort_unstable();
     overlapping.dedup();
+    let mut gone_wraps: Vec<(usize, Wrap)> = Vec::with_capacity(overlapping.len());
     for start in overlapping {
         if let Some(w) = map.remove(&start) {
-            removed.any_unmapped = true;
-            let mut exposed = false;
-            if let Some(id) = w.id {
-                let left = &*map;
-                let (live, was_exposed) =
-                    super::pages::unmap(id, start as u64, w.len as u64, |lo, hi| most_of(left, lo as usize, hi as usize));
-                if live {
-                    removed.ids.push(id);
-                }
-                exposed = was_exposed;
+            gone_wraps.push((start, w));
+        }
+    }
+    // Re-insert untouched remnant slices before detaching page-table ownership so
+    // `pages::detach` hands remnant pages straight to the remnant wrap's id
+    // without any null gap in `WRAPS` or the live GPU page table.
+    let frame = crate::frame::current();
+    for &(r_at, r_len, r_handle, r_off, r_gpu) in remnants {
+        if r_len == 0 || r_handle == 0 || has_overlap(map, r_at, r_len) {
+            continue;
+        }
+        let id = super::pages::added(r_at as u64, r_len as u64, r_gpu);
+        map.insert(
+            r_at,
+            Wrap {
+                len: r_len,
+                handle: r_handle,
+                base_offset: r_off,
+                gpu: r_gpu,
+                id,
+                wrap_id: next_wrap_id(),
+                owned: false,
+                touched: AtomicBool::new(false),
+                last_used: AtomicU64::new(frame),
+            },
+        );
+        WRAPPED.fetch_add(r_len as u64, Ordering::Relaxed);
+        WRAP_EPOCH.fetch_add(1, Ordering::Release);
+        removed.remnants_inserted.push((r_at as u64, r_len as u64));
+    }
+    for (start, w) in gone_wraps {
+        removed.any_unmapped = true;
+        let mut exposed = false;
+        if let Some(id) = w.id {
+            let left = &*map;
+            let (live, was_exposed) =
+                super::pages::detach(id, start as u64, w.len as u64, |lo, hi| most_of(left, lo as usize, hi as usize));
+            if live {
+                removed.unmap_pair_ids.push(id);
             }
-            let views = crate::descriptor::metal::wrap_gone(w.wrap_id);
-            let touched = w.touched.load(Ordering::Acquire);
+            exposed = was_exposed;
+        }
+        let touched = w.touched.load(Ordering::Acquire);
+        if defer {
+            let views = crate::descriptor::metal::wrap_gone(w.wrap_id, true);
             if touched || exposed || !views.is_empty() {
                 removed.needs_wait = true;
                 removed_wrap_ids.push(w.wrap_id);
             }
             removed.views.extend(views);
-            let w_len = w.len;
-            if w.owned {
-                removed.wraps.push(w);
+        } else {
+            let live_uses = crate::descriptor::metal::has_live_uses(w.wrap_id)
+                || crate::descriptor::metal::has_typed_views(w.wrap_id);
+            if touched || exposed || live_uses {
+                removed.needs_wait = true;
+                removed_wrap_ids.push(w.wrap_id);
             }
-            WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
+            removed.sync_wrap_gone.push(w.wrap_id);
         }
+        let w_len = w.len;
+        if w.owned {
+            removed.wraps.push(w);
+        }
+        WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
     }
     note_removed_wraps(&removed_wrap_ids);
     removed

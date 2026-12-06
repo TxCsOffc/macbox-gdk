@@ -218,9 +218,45 @@ pub(crate) fn forget_at(memory: u64) {
     drop(evicted);
 }
 
+/// The marks under which [`evict_unused`] gives up unused textures for the
+/// Mac's own free memory (`MACBOX_METAL_TEX_HOST`): unset, `host`,
+/// `host:<low GB>` or `host:<low GB>:<free GB>` as `MACBOX_RELEASE_COPIES`
+/// reads them (15 and 17 GB by default), `0` for never. On a 48 GiB Mac the
+/// title's GPU memory reached ~33 GiB wired with 0.3 GiB free, macOS's count
+/// at 23 % (11 GiB): the driver then unwired GPU memory and wired it again
+/// through the compressor and swap, the GPU idle 100-250 ms at a time, while
+/// the budget below, sized from the console's memory, kept 2.4 GiB of
+/// textures nothing viewed.
+fn host_marks() -> Option<(u64, u64)> {
+    static MARKS: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *MARKS.get_or_init(|| {
+        let v = std::env::var("MACBOX_METAL_TEX_HOST").ok();
+        let marks = match crate::release_copies::mode_from(Some(v.as_deref().unwrap_or("host"))) {
+            crate::release_copies::Mode::Host { low, free } => Some((low, free)),
+            _ => None,
+        };
+        if v.is_some() {
+            tracing::info!(?marks, "MACBOX_METAL_TEX_HOST: unused textures go below these bytes free (low, free)");
+        }
+        marks
+    })
+}
+
+/// Bytes of unused textures to give up for the Mac's free memory: none
+/// unless less than the low mark is free, else up to the free mark.
+fn host_need() -> u64 {
+    let Some((low, free)) = host_marks() else { return 0 };
+    let Some(m) = crate::release_copies::host::memory() else { return 0 };
+    crate::release_copies::host_excess(m.available, low, free)
+}
+
+/// Unused textures given up for the Mac's free memory: count and bytes.
+static HOST_EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
 /// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
 pub(crate) fn evict_unused(frame: u64) {
+    let need = host_need();
     // Size the texture cache budget from both the emulated console's memory
     // footprint and the host GPU's recommended working set: large enough to
     // keep initial-load and active-area textures warm (0 load-time evictions),
@@ -258,11 +294,11 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
-        let unused_floor = if lb + ub > hard_high { 0 } else { (unused_low / 2).min(256 << 20) };
-        if ub <= unused_floor || (ub <= unused_high && lb + ub <= total_high) {
+        let unused_floor = if lb + ub > hard_high || need > 0 { 0 } else { (unused_low / 2).min(256 << 20) };
+        if ub <= unused_floor || (need == 0 && ub <= unused_high && lb + ub <= total_high) {
             return;
         }
-        let min_age: u64 = if lb + ub > total_high { 60 } else { 300 };
+        let min_age: u64 = if need > 0 { 30 } else if lb + ub > total_high { 60 } else { 300 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
@@ -280,25 +316,26 @@ pub(crate) fn evict_unused(frame: u64) {
         (lb, ub, cands)
     };
     let over_hard = live_b + unused_b > hard_high;
-    let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(256 << 20) };
-    let min_age: u64 = if live_b + unused_b > total_high { 60 } else { 300 };
+    let unused_floor = if over_hard || need > 0 { 0 } else { (unused_low / 2).min(256 << 20) };
+    let min_age: u64 = if need > 0 { 30 } else if live_b + unused_b > total_high { 60 } else { 300 };
     // Spread normal LRU trimming across calls so releasing thousands of cold
-    // Metal textures never stalls a gameplay frame; allow full drain above hard_high.
-    let max_evict = if over_hard { usize::MAX } else { 256 };
+    // Metal textures never stalls a gameplay frame; allow full drain above
+    // hard_high, and more per call while the Mac is short of memory.
+    let max_evict = if over_hard { usize::MAX } else if need > 0 { 2048 } else { 256 };
     if !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
+        let mut given = 0u64;
         let mut evicted = Vec::new();
         let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
         let mut to_evict: Vec<(usize, (MemoryKey, u64), usize)> = Vec::new();
         for (_, k, mem, sz) in cands {
-            if to_evict.len() >= max_evict
-                || rem_unused <= unused_floor
-                || (rem_unused <= unused_low && live_b + rem_unused <= total_high)
-            {
+            let budget_met = rem_unused <= unused_floor || (rem_unused <= unused_low && live_b + rem_unused <= total_high);
+            if to_evict.len() >= max_evict || (budget_met && given >= need) || rem_unused == 0 {
                 break;
             }
             rem_unused = rem_unused.saturating_sub(sz);
+            given += sz;
             to_evict.push(((mem >> 16) & (TEXTURE_SHARDS - 1), k, mem));
         }
         to_evict.sort_unstable_by_key(|&(s, _, _)| s);
@@ -325,6 +362,10 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
             i = j;
+        }
+        if need > 0 && !evicted.is_empty() {
+            HOST_EVICTED[0].fetch_add(evicted.len() as u64, Ordering::Relaxed);
+            HOST_EVICTED[1].fetch_add(evicted.iter().map(|t| t.est_bytes).sum::<u64>(), Ordering::Relaxed);
         }
         if !by_remove.is_empty() {
             let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -430,8 +471,10 @@ pub(crate) fn debug_stats() -> String {
     uniq_b += (cur_e - cur_s) as u64;
     let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
-        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
+        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade} host_ev={}({}M)",
+        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20,
+        HOST_EVICTED[0].load(Ordering::Relaxed),
+        HOST_EVICTED[1].load(Ordering::Relaxed) >> 20
     )
 }
 /// Compact entry in [`VIEWED`] carrying a cached copy of `tracked_bit` so
@@ -777,6 +820,16 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
         }
     }
     work
+}
+
+/// Uploads of CPU-fed textures whose memory held pages the title has not
+/// mapped (uploaded as zeros), those zero bytes, and textures first seen with
+/// nothing to copy (marked tried, so no upload until a write is noticed), since
+/// the last [`take_zero_uploads`].
+static ZERO_UPLOADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn take_zero_uploads() -> [u64; 3] {
+    [0, 1, 2].map(|i| ZERO_UPLOADS[i].swap(0, Ordering::Relaxed))
 }
 
 /// Copies bound again mid-frame while their memory may have changed since
@@ -2111,7 +2164,12 @@ impl MetalTexture {
                     st.unmapped.insert(p);
                 }
             }
+            if !zero.is_empty() {
+                ZERO_UPLOADS[0].fetch_add(1, Ordering::Relaxed);
+                ZERO_UPLOADS[1].fetch_add(zero.iter().map(|&(a, b)| (b.saturating_sub(a)) as u64).sum::<u64>() >> 10, Ordering::Relaxed);
+            }
             if !tried && copy.is_empty() {
+                ZERO_UPLOADS[2].fetch_add(1, Ordering::Relaxed);
                 st.hashes.fill(1);
                 st.page_hashes.fill(1);
                 self.tried.store(true, Ordering::Relaxed);

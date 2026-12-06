@@ -46,6 +46,8 @@ const ORDER: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    nan_guard: 0,
+    quad_mask: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.
@@ -118,7 +120,7 @@ fn all_read(w: &mut Vec<u32>, dword: u32) {
 
 /// Writers before, readers after: lane 40 sets dword 1 under a branch, then
 /// every lane reads it (1 in every lane on the console).
-fn writers_then_readers() -> Vec<u32> {
+pub(super) fn writers_then_readers() -> Vec<u32> {
     let mut w = cleared();
     w.extend([cmpx_eq_v0(40), execz(4), v_mov(6, 0), v_mov(7, 1)]);
     w.extend(ds(DS_WRITE, 4, 6, 7, 0, 0)); // ds_write_b32 v6, v7 offset:4
@@ -170,7 +172,7 @@ fn flag_loop(leak: bool) -> Vec<u32> {
 /// A maximum: the lanes other than lane 5 raise dword 0 to their thread id
 /// under a branch (`also_min`: and lower dword 0 to it), then every lane
 /// reads it (63 in every lane on the console).
-fn group_maximum(also_min: bool) -> Vec<u32> {
+pub(super) fn group_maximum(also_min: bool) -> Vec<u32> {
     let mut w = cleared();
     w.extend([
         cmpx_ne(5, 0),
@@ -207,7 +209,7 @@ fn all_under_one_branch() -> Vec<u32> {
 }
 
 /// An atomic that hands each lane the value before its own addition.
-fn counted() -> Vec<u32> {
+pub(super) fn counted() -> Vec<u32> {
     let mut w = cleared();
     w.push(v_mov(6, 0));
     w.extend(ds(DS_ADD_RTN, 0, 6, 0, 0, 4)); // ds_add_rtn_u32 v4, v6, v0
@@ -217,10 +219,24 @@ fn counted() -> Vec<u32> {
     w
 }
 
+/// Across the halves: every lane writes its thread id to dword `id`, then reads dword
+/// `id ^ 32`, the lane 32 away in the other half (`id ^ 32` on the console).
+pub(super) fn swapped() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([V16_IS_32_TIMES_V0, 0x340C_0082]); // v_lshlrev_b32 v6, 2, v0
+    w.extend(ds(DS_WRITE, 0, 6, 0, 0, 0)); // ds_write_b32 v6, v0
+    w.extend([0x3A0E_0CFF, 128]); // v_xor_b32 v7, 0x80, v6
+    w.extend(ds(DS_READ, 0, 7, 0, 0, 4)); // ds_read_b32 v4, v7
+    w.push(S_WAITCNT_LGKM);
+    w.extend(store(4, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
 /// The hand-encoded words are the instructions their comments name.
 #[test]
 fn the_test_programs_are_what_their_comments_say() {
-    let programs: [(Vec<u32>, &[&str]); 5] = [
+    let programs: [(Vec<u32>, &[&str]); 6] = [
         (
             writers_then_readers(),
             &[
@@ -257,6 +273,7 @@ fn the_test_programs_are_what_their_comments_say() {
             &["ds_write_b32 v6, v6\nds_add_u32 v6, v0\nds_read_b32 v4, v6"],
         ),
         (counted(), &["ds_add_rtn_u32 v4, v6, v0"]),
+        (swapped(), &["v_lshlrev_b32 v6, 2, v0\nds_write_b32 v6, v0\nv_xor_b32 v7, lit(0x00000080), v6\nds_read_b32 v4, v7"]),
     ];
     for (words, wants) in programs {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

@@ -337,6 +337,47 @@ impl Shader {
         }
     }
 
+    /// A compute shader written for waves of 64 lanes, rewritten for host waves of 32 whose
+    /// threads each carry console lanes `n` and `n + 32` ([`super::bitcode`]'s lane pairs;
+    /// after larp, GPL-3.0): it then requires waves of 32 and declares half the console's
+    /// threads, in one row (a width that is a multiple of the wave size, so the host fills
+    /// its waves). A group of several console waves takes its console wave's number from a
+    /// 1-dword group-memory counter behind a group barrier of `mode` when a spare dword fits
+    /// within the 32 KiB shared-memory limit, or from `waveReadLaneFirst(flat) & !31`
+    /// doubled when the program already occupies all 32 KiB.
+    pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
+        use super::bitcode::pairs::WaveId;
+        const MAX_TGSM_BYTES: u32 = 32768;
+        let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let group = match (threads, self.wave_size, &self.mesh) {
+            (Some(g), Some(64), None) if g >= 64 && g.is_multiple_of(64) => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves"),
+        };
+        let has_lds = self.lds_dwords > 0 || self.lds.is_some();
+        let wave_id = if group == 64 {
+            WaveId::Single
+        } else if !has_lds {
+            self.lds_dwords = 1;
+            WaveId::Counter(self.lds(), 0, mode)
+        } else if self.lds_dwords.saturating_mul(4) + 4 <= MAX_TGSM_BYTES {
+            let arr = self.m.array(1, self.t.i32);
+            let ctr = self.m.global("pair_counter", arr, 3);
+            WaveId::Counter(ctr, 0, mode)
+        } else {
+            WaveId::Linear
+        };
+        // One-wave groups order intra-wave LDS with a full group sync + TGSM
+        // fence (`1 | 8`); multi-wave groups use a TGSM memory fence without
+        // group sync (`8`) so wave-divergent LDS accesses cannot deadlock
+        // other waves (inter-wave accesses keep the console's `s_barrier`).
+        let lds_fence = if group == 64 { 1 | 8 } else { 8 };
+        self.m.pair_lanes(wave_id, Some(lds_fence))?;
+        self.threads = Some([group / 2, 1, 1]);
+        self.wave_size = Some(32);
+        self.flags |= flags::WAVE_OPS;
+        Ok(())
+    }
+
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
     /// space 3.
     pub fn lds(&mut self) -> V {
@@ -413,6 +454,34 @@ impl Shader {
         );
         // The size is known in `finish`, which fixes this placeholder.
         self.annotate(block, h, 13, u32::MAX)
+    }
+
+    /// Kills the pixel in `block` when its bit of `mask` (a
+    /// [`super::USER_QUAD_MASK`] dword) is clear: bit `(x & 1) | (y & 1) << 1`
+    /// of its window position, read from input element `position`
+    /// (`SV_Position`, the pixel's centre). A killed pixel goes on as a helper
+    /// of its quad: it writes no target, no depth or stencil and stores
+    /// nothing.
+    pub fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
+        use super::bitcode::{Bin, Cast};
+        let one = self.m.i32(1);
+        let parity = |s: &mut Self, col: u8| {
+            // (the component is marked read by `load_any_input`'s rule: usage bit)
+            s.inputs[position].usage |= 1 << col;
+            let args = [s.m.i32(position as u32), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let f = s.op(block, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            let i = s.m.cast(block, Cast::FpToUi, f, s.t.i32);
+            s.m.bin(block, Bin::And, i, one)
+        };
+        let x = parity(self, 0);
+        let y = parity(self, 1);
+        let y = self.m.bin(block, Bin::Shl, y, one);
+        let bit = self.m.bin(block, Bin::Or, x, y);
+        let shifted = self.m.bin(block, Bin::LShr, mask, bit);
+        let keep = self.m.bin(block, Bin::And, shifted, one);
+        let zero = self.m.i32(0);
+        let kill = self.m.cmp(block, pred::EQ, keep, zero);
+        self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
     /// The handle of the root CBV of root parameter `slot`, made in the

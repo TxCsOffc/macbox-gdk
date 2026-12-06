@@ -64,10 +64,6 @@ impl Lower<'_> {
             return Err("a wave reduction in a mesh shader");
         }
         self.same_half("a wave reduction over both 32-lane halves (wave64 on a 32-lane host)")?;
-        let (lo, hi) = (self.i32_of(lo)?, self.i32_of(hi)?);
-        if self.s.m.int_value(lo) != Some(0) || self.s.m.int_value(hi) != Some(ONE_HIGH.into()) {
-            return Err("a whole-wave sum of 64-bit floats other than of the constant 1.0");
-        }
         let c = self.cur;
         let &m = self
             .x
@@ -75,6 +71,9 @@ impl Lower<'_> {
             .masks
             .get(&mask)
             .ok_or("a wave reduction's untracked mask")?;
+        if !self.const_under_mask(lo, m, 0)? || !self.const_under_mask(hi, m, ONE_HIGH)? {
+            return Err("a whole-wave sum of 64-bit floats other than of the constant 1.0");
+        }
         if !high {
             // A count of at most 64 has no bit in the low dword.
             return Ok(self.s.m.i32(0));
@@ -94,5 +93,44 @@ impl Lower<'_> {
             &[x, sum, unsigned],
         );
         Ok(count_f64_high(&mut self.s.m, c, n))
+    }
+
+    /// Whether `ir_v` holds constant `want` in every lane of `mask`: either
+    /// lowered directly to `want`, or written by a plain `v_mov_b32` of
+    /// `want` whose guard holds for every lane of `mask` (as happens under
+    /// lockstep lowering, where a guarded move becomes a `select`).
+    fn const_under_mask(&mut self, ir_v: Value, mask: Bool, want: u32) -> Result<bool, Why> {
+        let v = self.i32_of(ir_v)?;
+        if self.s.m.int_value(v) == Some(want.into()) {
+            return Ok(true);
+        }
+        let Some((db, di, inst)) = self.x.p.blocks.iter().enumerate().find_map(|(b, blk)| {
+            blk.insts.iter().enumerate().find_map(|(i, inst)| {
+                inst.writes.iter().any(|&(_, w)| w == ir_v).then_some((b, i, inst))
+            })
+        }) else {
+            return Ok(false);
+        };
+        if inst.name() != "v_mov_b32" {
+            return Ok(false);
+        }
+        let Fields::Valu(f) = &inst.fields else {
+            return Ok(false);
+        };
+        if f.abs != 0 || f.neg != 0 || f.sdwa.is_some() || f.dpp.is_some() || f.clamp || f.omod != 0 {
+            return Ok(false);
+        }
+        let imm = match f.src.first() {
+            Some(Operand::Literal(x)) => Some(*x),
+            Some(Operand::Const(k)) => crate::resource::inline(*k),
+            _ => None,
+        };
+        if imm != Some(want) {
+            return Ok(false);
+        }
+        match self.x.st.guards[db][di] {
+            None => Ok(true),
+            Some(guard) => Ok(!self.x.st.bools.meet(&[(mask, true), (guard, false)])),
+        }
     }
 }
