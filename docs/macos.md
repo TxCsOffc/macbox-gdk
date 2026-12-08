@@ -132,6 +132,8 @@ Read at any time:
 
 A `MACBOX_<NAME> <value>` line is set as that environment variable when the program starts, so any switch read once
 can be set from the file too (the file wins over the launch command).
+This is the Windows side's environment: the `MACBOX_METAL_*` switches the Unix bridge reads with `getenv` are not
+reached by it and still go on the launch command (`play.sh <name> MACBOX_METAL_CLAMP_STATS=1`).
 
 `MACBOX_DRAW_HIST=1` logs, at each frame line, the pipelines whose draw count falls to a quarter of its peak between
 frames, and writes the latest frame's pipelines (pixel hash, vertex hash, draws, indirect draws) to
