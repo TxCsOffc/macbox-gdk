@@ -145,6 +145,8 @@ enum Console {
 static ALLOC: gdk_gpu::CountingAlloc = gdk_gpu::CountingAlloc;
 
 fn main() -> Result<()> {
+    // mac: `MACBOX_*` lines of the live file (`MACBOX_LIVE_FILE`) set the switches before anything reads them.
+    gdk_gpu::apply_live_env();
     gdk_core::logging::init("info");
     // The audio recorder `run` starts for `MACBOX_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

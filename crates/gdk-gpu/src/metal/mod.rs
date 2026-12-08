@@ -570,6 +570,7 @@ impl Metal {
                 p50_ms = format_args!("{:.1}", times.p50_ms),
                 p95_ms = format_args!("{:.1}", times.p95_ms),
                 p99_ms = format_args!("{:.1}", times.p99_ms),
+            crate::live::log(frames);
                 max_ms = format_args!("{:.1}", times.max_ms),
                 over_100ms = times.stalls,
                 gpu_ms = format_args!("{gpu_ms:.1}"),

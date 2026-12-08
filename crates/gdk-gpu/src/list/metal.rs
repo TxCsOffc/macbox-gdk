@@ -1765,6 +1765,8 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 }
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    // mac: the live file (`crate::live`).
+    crate::live::bind(this, pipeline);
     // mac: `MACBOX_MASK_COUNT=1` (`crate::mask_count`).
     if crate::mask_count::on() {
         crate::mask_count::pipeline(this, pipeline);
@@ -2046,6 +2048,9 @@ impl Recording {
 }
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    if crate::live::skip_draw(this) {
+        return;
+    }
     super::count_draw();
     super::count_masked(this);
     with(this, |r| {
@@ -2077,6 +2082,9 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 }
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+    if crate::live::skip_draw(this) {
+        return;
+    }
     super::count_draw();
     super::count_masked(this);
     with(this, |r| {
@@ -2133,6 +2141,9 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 }
 
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    if crate::live::skip_draw(this) {
+        return;
+    }
     super::count_draw();
     super::count_masked(this);
     with(this, |r| {
@@ -2906,10 +2917,16 @@ impl Recording {
 }
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
+    if !matches!(crate::signature::layout(signature), Some((_, [[2 | 105, ..]])))
+        && (crate::live::skip_draw(this) || crate::live::flag("skip_indirect", false))
+    {
+        return;
+    }
     super::count_draw();
     // mac: `MACBOX_MASK_COUNT=1` counts an indirect draw or mesh dispatch as a draw.
     if crate::mask_count::on() && !matches!(crate::signature::layout(signature), Some((_, [[2 | 105, ..]]))) {
         super::count_masked(this);
+        crate::mask_count::mark_indirect(this);
     }
     with(this, |r| {
         if !r.indirect(signature, max, records, offset, count, count_offset) {

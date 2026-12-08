@@ -1458,6 +1458,8 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
+    // mac: the live file (`crate::live`).
+    crate::live::bind(this, pipeline);
     // mac: `MACBOX_MASK_COUNT=1` (`crate::mask_count`).
     if crate::mask_count::on() {
         crate::mask_count::pipeline(this, pipeline);
@@ -1886,6 +1888,9 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        if crate::live::skip_draw(this) {
+            return;
+        }
         super::count_draw();
         super::count_masked(this);
         with_state(this, |list, s| {
@@ -1904,6 +1909,9 @@ mod state {
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        if crate::live::skip_draw(this) {
+            return;
+        }
         super::count_draw();
         super::count_masked(this);
         if y * z != 1 {
@@ -1922,6 +1930,9 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        if crate::live::skip_draw(this) {
+            return;
+        }
         super::count_draw();
         super::count_masked(this);
         if indirect != 0 {
@@ -1939,6 +1950,9 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        if crate::live::skip_draw(this) {
+            return;
+        }
         super::count_draw();
         super::count_masked(this);
         with_state(this, |list, s| {
@@ -2055,6 +2069,9 @@ fn run_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        if kind != DISPATCH && crate::live::skip_draw(this) {
+            return true;
+        }
         if kind != DISPATCH {
             count_masked(this);
         }

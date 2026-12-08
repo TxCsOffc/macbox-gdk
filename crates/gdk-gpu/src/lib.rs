@@ -64,6 +64,11 @@ pub mod dxgi;
 #[cfg(any(windows, test))]
 pub mod dxr;
 // mac: `MACBOX_MASK_COUNT=1`, log only.
+mod live;
+/// The live settings file's `MACBOX_*` lines as environment variables (`live::apply_env`), at the start of `main`.
+pub fn apply_live_env() {
+    live::apply_env();
+}
 mod mask_count;
 mod quad_mask;
 // mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.

@@ -115,3 +115,24 @@ tools/macos/tests/query-directory.sh
 ```
 
 The probe checks continuation, end-of-directory, and restart when the Windows x64 caller leaves a nonzero padding byte next to the restart flag.
+
+## The live settings file
+
+While a title runs, `MACBOX_LIVE_FILE` (default `Z:\tmp\macbox-live.txt`, that is `/tmp/macbox-live.txt` on the Mac)
+is read again every half second: one `key value` per line, `#` starts a comment, a missing file means no keys.
+
+Read at any time:
+
+| key | meaning |
+|---|---|
+| `skip_ps <hex hash> ...` | draws whose pixel shader hash is listed are not recorded |
+| `skip_vs <hex hash> ...` | the same for the vertex (or mesh) shader hash |
+| `skip_indirect 1` | indirect draws (ExecuteIndirect that is not a dispatch) are not recorded |
+| `quad_mask 0\|1` | the title's quad sample mask is ignored (0) or honoured (1) |
+
+A `MACBOX_<NAME> <value>` line is set as that environment variable when the program starts, so any switch read once
+can be set from the file too (the file wins over the launch command).
+
+`MACBOX_DRAW_HIST=1` logs, at each frame line, the pipelines whose draw count falls to a quarter of its peak between
+frames, and writes the latest frame's pipelines (pixel hash, vertex hash, draws, indirect draws) to
+`Z:\tmp\macbox-pipelines.txt`: take hashes from there for `skip_ps` and bisect which pipeline draws what.

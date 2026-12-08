@@ -21,7 +21,7 @@
 // Draws reach it from the host build's lists only.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
 use crate::object::This;
@@ -38,7 +38,7 @@ const TOP: usize = 10;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on(NAME);
+        let on = crate::switch::on(NAME) || hist_on();
         if on {
             tracing::info!(
                 "{NAME}=1: list method 0x470 (the sample mask) and the draws under each mask are counted \
@@ -47,6 +47,79 @@ pub(crate) fn on() -> bool {
         }
         on
     })
+}
+
+/// `MACBOX_DRAW_HIST=1`: draws per pipeline (pixel and vertex shader hash) in each presented frame, and at each
+/// frame line the pipelines whose draw count jumps between the last frames (a model that is in one frame and not in
+/// the next shows up as a count that falls to or near zero). Read once.
+pub(crate) fn hist_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MACBOX_DRAW_HIST"))
+}
+
+/// Frames kept for the draw histogram.
+const HIST_FRAMES: usize = 12;
+
+#[derive(Default)]
+struct Hist {
+    cache: HashMap<usize, (u64, u64)>,
+    current: HashMap<(u64, u64), u32>,
+    /// Of `current`, the draws that came through ExecuteIndirect.
+    indirect: HashMap<(u64, u64), u32>,
+    last_indirect: HashMap<(u64, u64), u32>,
+    ring: VecDeque<HashMap<(u64, u64), u32>>,
+}
+
+impl Hist {
+    fn frame_end(&mut self) {
+        self.last_indirect = std::mem::take(&mut self.indirect);
+        let done = std::mem::take(&mut self.current);
+        if self.ring.len() == HIST_FRAMES {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(done);
+    }
+
+    fn report(&self) -> String {
+        let n = self.ring.len();
+        if n < 4 {
+            return "MACBOX_DRAW_HIST: not enough frames yet".into();
+        }
+        let mut keys: std::collections::HashSet<(u64, u64)> = Default::default();
+        for f in &self.ring {
+            keys.extend(f.keys().copied());
+        }
+        let mut rows: Vec<(u32, u32, (u64, u64), Vec<u32>)> = keys
+            .into_iter()
+            .map(|k| {
+                let counts: Vec<u32> = self.ring.iter().map(|f| f.get(&k).copied().unwrap_or(0)).collect();
+                let max = *counts.iter().max().unwrap_or(&0);
+                let min = *counts.iter().min().unwrap_or(&0);
+                (max.saturating_sub(min), max, k, counts)
+            })
+            .filter(|(spread, max, _, counts)| *max >= 8 && counts.iter().min().copied().unwrap_or(0) * 4 <= *max && *spread > 0)
+            .collect();
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        let total: u32 = self.ring.back().map(|f| f.values().sum()).unwrap_or(0);
+        // The latest frame's pipelines, most draws first, for `skip_ps` bisecting (`crate::live`).
+        if let Some(latest) = self.ring.back() {
+            let mut all: Vec<(&(u64, u64), &u32)> = latest.iter().collect();
+            all.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            let text: String = all
+                .iter()
+                .map(|((ps, vs), n)| format!("{ps:016x} {vs:016x} {n} {}\n", self.last_indirect.get(&(*ps, *vs)).copied().unwrap_or(0)))
+                .collect();
+            let _ = std::fs::write(r"Z:\tmp\macbox-pipelines.txt", format!("# ps vs draws indirect-draws (latest frame)\n{text}"));
+        }
+        let mut out = format!("MACBOX_DRAW_HIST: last {n} frames, {total} draws in the latest; pipelines whose draws fall to <=1/4 of their peak between frames (ps/vs hash: draws per frame, oldest first):");
+        for (spread, _, (ps, vs), counts) in rows.iter().take(14) {
+            out += &format!("\n  ps={ps:016x} vs={vs:016x} spread {spread}: {counts:?}");
+        }
+        if rows.is_empty() {
+            out += " none";
+        }
+        out
+    }
 }
 
 /// A list as the counter sees it.
@@ -141,6 +214,7 @@ impl Window {
 struct Counter {
     lists: HashMap<usize, Track>,
     window: Window,
+    hist: Hist,
 }
 
 fn with(f: impl FnOnce(&mut Counter)) {
@@ -172,6 +246,22 @@ impl Counter {
     /// A draw into `list`; `shaders` names a pipeline (by address).
     fn draw(&mut self, list: usize, shaders: impl FnOnce(usize) -> (u64, u64)) {
         let track = self.lists.get(&list).copied().unwrap_or_default();
+        let key = if hist_on() {
+            let key = match self.hist.cache.get(&track.pipeline) {
+                Some(key) => *key,
+                None => {
+                    let key = shaders(track.pipeline);
+                    self.hist.cache.insert(track.pipeline, key);
+                    key
+                }
+            };
+            *self.hist.current.entry(key).or_insert(0) += 1;
+            self.window.draw(track.mask, || key);
+            return;
+        } else {
+            None::<(u64, u64)>
+        };
+        let _ = key;
         self.window.draw(track.mask, || shaders(track.pipeline));
     }
 }
@@ -196,6 +286,26 @@ pub(crate) fn draw(list: This) {
     with(|c| c.draw(list as usize, shaders));
 }
 
+/// The draw just counted for `list` came through ExecuteIndirect (`MACBOX_DRAW_HIST=1`).
+pub(crate) fn mark_indirect(list: This) {
+    if !hist_on() {
+        return;
+    }
+    with(|c| {
+        let pipeline = c.lists.get(&(list as usize)).copied().unwrap_or_default().pipeline;
+        if let Some(key) = c.hist.cache.get(&pipeline).copied() {
+            *c.hist.indirect.entry(key).or_insert(0) += 1;
+        }
+    });
+}
+
+/// A frame was presented (`MACBOX_DRAW_HIST=1`).
+pub(crate) fn frame_end() {
+    if hist_on() {
+        with(|c| c.hist.frame_end());
+    }
+}
+
 /// A pipeline's (pixel, vertex or mesh) shader hashes, 0 for none.
 fn shaders(pipeline: usize) -> (u64, u64) {
     let hash = |stages: &[&str]| {
@@ -216,6 +326,11 @@ pub(crate) fn log(frames: f64) {
     let mut window = Window::default();
     with(|c| std::mem::swap(&mut c.window, &mut window));
     tracing::info!("{}", window.line(frames));
+    if hist_on() {
+        let mut text = String::new();
+        with(|c| text = c.hist.report());
+        tracing::info!("{text}");
+    }
     // What the quad mask made of those draws (`MACBOX_QUAD_MASK`).
     crate::quad_mask::log(frames);
 }

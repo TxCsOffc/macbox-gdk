@@ -44,6 +44,10 @@ pub(crate) const FULL: u64 = u64::MAX;
 /// Whether the switch is on (it is, unless `MACBOX_QUAD_MASK=0`), read once;
 /// the first answer logs a line.
 pub(crate) fn on() -> bool {
+    // The live file's `quad_mask 0|1` wins from now on.
+    if let Some(live) = crate::live::quad_mask() {
+        return live;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = crate::switch::default_on(NAME);

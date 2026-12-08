@@ -6309,6 +6309,7 @@ impl Meter {
             crate::descriptor::reports::log(report_frames);
             // mac: `MACBOX_MASK_COUNT=1`'s line, with it only.
             crate::mask_count::log(report_frames);
+            crate::live::log(report_frames);
             let (textures, bytes, used, shared, saved, replaced) = crate::resource::texture_counts();
             let (heaps, heap_used, heap_free) = crate::placement::stats();
             tracing::info!(

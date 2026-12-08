@@ -858,6 +858,8 @@ extern "system" fn present(
     #[cfg(windows)]
     account_frame(frame);
     #[cfg(windows)]
+    // mac: `MACBOX_DRAW_HIST=1` (`crate::mask_count`): a frame's draws are complete.
+    crate::mask_count::frame_end();
     crate::shadow::trim_pool();
     #[cfg(feature = "diagnostics")]
     crate::frame::presented();
